@@ -591,7 +591,9 @@ fn build_middleware(
         }
 
         if DnsDualStackIpSelectionMiddleware::is_configured(cfg) {
-            builder = builder.with(DnsDualStackIpSelectionMiddleware);
+            // Background re-runs only help when the cache keeps their answers.
+            let client = (cfg.cache_size() > 0).then(|| dns_handle.clone());
+            builder = builder.with(DnsDualStackIpSelectionMiddleware::new(client));
         }
 
         if !cfg.bogus_nxdomain().is_empty() {
