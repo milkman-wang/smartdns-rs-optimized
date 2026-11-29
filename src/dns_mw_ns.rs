@@ -888,6 +888,9 @@ async fn per_nameserver_lookup_ip(
         return res;
     }
 
+    // Set when an address is dropped by the blacklist: the answer is then
+    // untrusted, not just short of usable addresses.
+    let blacklisted = std::cell::Cell::new(false);
     let ip_filter = |ip: &IpAddr| {
         // whitelist
         if whitelist_on && whitelist_ip.contains(ip) {
@@ -895,6 +898,7 @@ async fn per_nameserver_lookup_ip(
         }
 
         if blacklist_on && blacklist_ip.contains(ip) {
+            blacklisted.set(true);
             return false;
         }
 
@@ -909,6 +913,11 @@ async fn per_nameserver_lookup_ip(
             let had_ip = answers
                 .iter()
                 .any(|record| record.data().ip_addr().is_some());
+            let ip_ttl = answers
+                .iter()
+                .filter(|record| record.data().ip_addr().is_some())
+                .map(|record| record.ttl())
+                .min();
             let answers = {
                 let mut new_ans = Vec::new();
                 let mut alias_set = Vec::new(); // dedup
@@ -942,10 +951,26 @@ async fn per_nameserver_lookup_ip(
             };
 
             if answers.is_empty() {
+                // Every address was dropped by `ignore-ip` alone: the name has no
+                // address the user wants, which every upstream will confirm. Answer
+                // NODATA with an SOA so the reply is valid at once (no wait for the
+                // slowest upstream, then SERVFAIL) and the cache keeps it.
+                if had_ip && !blacklisted.get() {
+                    let soa = Record::from_rdata(
+                        query.name().clone(),
+                        ip_ttl.unwrap_or(0),
+                        <crate::libdns::proto::rr::rdata::SOA as crate::dns::DefaultSOA>::default_soa(),
+                    );
+                    let mut no_records: crate::libdns::proto::NoRecords =
+                        AuthorityData::new(Box::new(query), Some(Box::new(soa)), true, false, None)
+                            .into();
+                    no_records.response_code = ResponseCode::NoError;
+                    return Err(ProtoErrorKind::NoRecordsFound(no_records).into());
+                }
                 // An answer with no address of the queried type (only CNAMEs) is
                 // NODATA, not NXDOMAIN: the name exists, maybe for the other family.
-                // When every address was filtered out, this upstream has no usable
-                // answer; report a failure so other upstreams can still answer.
+                // When the blacklist dropped an address, this upstream's answer is
+                // untrusted; report a failure so other upstreams can still answer.
                 let no_records = AuthorityData::new(Box::new(query), None, true, false, None);
                 let mut no_records: crate::libdns::proto::NoRecords = no_records.into();
                 if had_ip {
@@ -1031,6 +1056,15 @@ mod tests {
         ip: Option<IpAddr>,
         blacklist: &IpSet,
     ) -> Result<DnsResponse, LookupError> {
+        filtered_lookup_with(record_type, ip, blacklist, &IpSet::default()).await
+    }
+
+    async fn filtered_lookup_with(
+        record_type: RecordType,
+        ip: Option<IpAddr>,
+        blacklist: &IpSet,
+        ignore: &IpSet,
+    ) -> Result<DnsResponse, LookupError> {
         use crate::config::NameServerInfo;
         use crate::dns_url::DnsUrl;
         use crate::libdns::proto::op::Message;
@@ -1070,7 +1104,7 @@ mod tests {
             response_strategy: ResponseMode::FastestResponse,
             speed_check_mode: None,
             no_speed_check: true,
-            ignore_ip: &empty_ips,
+            ignore_ip: ignore,
             whitelist_ip: &empty_ips,
             blacklist_ip: blacklist,
             ip_alias: &empty_aliases,
@@ -1114,6 +1148,38 @@ mod tests {
 
         assert!(!err.is_negative_response());
         assert!(!err.is_nx_domain());
+    }
+
+    #[tokio::test]
+    async fn test_ip_filter_all_ignored_is_cacheable_nodata() {
+        for (record_type, ip, net) in [
+            (RecordType::A, "192.0.2.1", "192.0.2.0/24"),
+            (RecordType::AAAA, "240e::1", "240e::/16"),
+        ] {
+            let ignore = IpSet::new([net.parse().unwrap()]);
+            let err = filtered_lookup_with(
+                record_type,
+                Some(ip.parse().unwrap()),
+                &IpSet::default(),
+                &ignore,
+            )
+            .await
+            .expect_err("the only address is ignored");
+
+            // A valid NODATA: other upstreams need not be waited for.
+            assert!(err.is_negative_response());
+            assert!(!err.is_nx_domain());
+            let query = Query::query("alias.example.".parse().unwrap(), record_type);
+            let response = err.as_no_records_response(&query).unwrap();
+            assert_eq!(response.response_code(), ResponseCode::NoError);
+            // The SOA carries the answer's TTL, so the cache keeps the reply.
+            let soa_ttl = response
+                .authorities()
+                .iter()
+                .find(|r| r.record_type() == RecordType::SOA)
+                .map(|r| r.ttl());
+            assert_eq!(soa_ttl, Some(60));
+        }
     }
 
     #[tokio::test]

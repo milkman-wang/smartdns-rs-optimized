@@ -1,19 +1,66 @@
+use std::collections::HashSet;
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::{Either, select};
 use tokio::time::sleep;
 
+use crate::config::ServerOpts;
 use crate::config::SpeedCheckMode;
 use crate::dns::*;
 use crate::log::debug;
 use crate::middleware::*;
+use crate::server::DnsHandle;
 use crate::third_ext::FutureTimeoutExt;
 
-pub struct DnsDualStackIpSelectionMiddleware;
+/// Hides the slower address family of a name.
+///
+/// A client waiting on the answer never waits for the comparison: when the
+/// other family's answer or the probe results are not at hand, the answer goes
+/// out as is and the same query runs again in the background, where both
+/// families are resolved and probed in full. The cache then holds the compared
+/// answer, and cache refreshes (also background queries) keep it current.
+#[derive(Default)]
+pub struct DnsDualStackIpSelectionMiddleware {
+    /// Re-runs a query in the background; set only when answers are cached.
+    client: Option<DnsHandle>,
+    /// Background re-runs in flight, so a busy name starts only one.
+    rechecks: Arc<Mutex<HashSet<String>>>,
+}
 
 impl DnsDualStackIpSelectionMiddleware {
+    pub fn new(client: Option<DnsHandle>) -> Self {
+        Self {
+            client,
+            rechecks: Default::default(),
+        }
+    }
+
+    /// Runs `req` again as a background query, whose answer the cache stores.
+    fn recheck_in_background(&self, server_opts: &ServerOpts, req: &DnsRequest) {
+        let Some(client) = &self.client else {
+            return;
+        };
+        if server_opts.is_background {
+            return;
+        }
+        let query = req.query().original().clone();
+        let key = format!("{} {}", query.name(), query.query_type());
+        if !self.rechecks.lock().unwrap().insert(key.clone()) {
+            return;
+        }
+        let mut opts = server_opts.clone();
+        opts.is_background = true;
+        let client = client.with_new_opt(opts);
+        let rechecks = self.rechecks.clone();
+        tokio::spawn(async move {
+            client.send(query).await;
+            rechecks.lock().unwrap().remove(&key);
+        });
+    }
+
     pub fn is_configured(cfg: &crate::dns_conf::RuntimeConfig) -> bool {
         cfg.dualstack_ip_selection()
             || cfg.dualstack_ip_prefer_ipv4()
@@ -122,6 +169,10 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError>
             result
         };
         let that = std::pin::pin!(that);
+        // No client waits on a background query, so it can wait for the other
+        // family and probe both.
+        let server_opts = ctx.server_opts.clone();
+        let background = server_opts.is_background;
         let this = next.run(ctx, req);
 
         let dual_task = futures::future::select(this, that).await;
@@ -145,18 +196,35 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError>
         match dual_task {
             Either::Left((res, that)) => match res {
                 Ok(this) => {
-                    let that = that.timeout(selection_threshold).await;
+                    let that = if background {
+                        Ok(that.await)
+                    } else {
+                        that.timeout(selection_threshold).await
+                    };
 
-                    if let Ok(Ok(that)) = that {
-                        let that_faster = matches!(
-                            which_faster(&this, &that, &speed_check_mode, selection_threshold)
-                                .await,
-                            Either::Right(_)
-                        );
+                    let that_faster = match that {
+                        Ok(Ok(that)) => {
+                            compare(
+                                &this,
+                                &that,
+                                &speed_check_mode,
+                                selection_threshold,
+                                background,
+                            )
+                            .await
+                        }
+                        // The other family failed: nothing to prefer.
+                        Ok(Err(_)) => Some(false),
+                        // Not answered in time: compare in the background.
+                        Err(_) => None,
+                    };
 
-                        if that_faster && (prefer_that || matches!(query_type, AAAA)) {
+                    match that_faster {
+                        Some(true) if prefer_that || matches!(query_type, AAAA) => {
                             return this_no_records();
                         }
+                        Some(_) => (),
+                        None => self.recheck_in_background(&server_opts, req),
                     }
 
                     Ok(this)
@@ -166,14 +234,20 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError>
             Either::Right((res, this)) => match res {
                 Ok(that) => match this.await {
                     Ok(this) => {
-                        let that_faster = matches!(
-                            which_faster(&this, &that, &speed_check_mode, selection_threshold)
-                                .await,
-                            Either::Right(_)
-                        );
-
-                        if that_faster && (prefer_that || matches!(query_type, AAAA)) {
-                            return this_no_records();
+                        match compare(
+                            &this,
+                            &that,
+                            &speed_check_mode,
+                            selection_threshold,
+                            background,
+                        )
+                        .await
+                        {
+                            Some(true) if prefer_that || matches!(query_type, AAAA) => {
+                                return this_no_records();
+                            }
+                            Some(_) => (),
+                            None => self.recheck_in_background(&server_opts, req),
                         }
                         Ok(this)
                     }
@@ -182,6 +256,44 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError>
                 Err(_) => this.await,
             },
         }
+    }
+}
+
+/// Whether `that` answer is faster by more than `selection_threshold`. Probe
+/// results already measured decide at once; otherwise only a background query
+/// probes, and a foreground one gets `None` (compare later).
+async fn compare(
+    this: &DnsResponse,
+    that: &DnsResponse,
+    modes: &[SpeedCheckMode],
+    selection_threshold: Duration,
+    probe: bool,
+) -> Option<bool> {
+    if let Some(that_faster) = measured_faster(this, that, selection_threshold) {
+        return Some(that_faster);
+    }
+    if !probe {
+        return None;
+    }
+    Some(matches!(
+        which_faster(this, that, modes, selection_threshold).await,
+        Either::Right(_)
+    ))
+}
+
+/// Decides from probe results the lookups already measured, if both have one.
+fn measured_faster(
+    this: &DnsResponse,
+    that: &DnsResponse,
+    selection_threshold: Duration,
+) -> Option<bool> {
+    match (this.probe_result(), that.probe_result()) {
+        (ProbeResult::Measured(this), ProbeResult::Measured(that)) => {
+            Some(this.saturating_sub(that) > selection_threshold)
+        }
+        (ProbeResult::Failed, ProbeResult::Measured(_)) => Some(true),
+        (ProbeResult::Measured(_), ProbeResult::Failed) => Some(false),
+        _ => None,
     }
 }
 
@@ -283,17 +395,10 @@ async fn which_faster(
     modes: &[SpeedCheckMode],
     selection_threshold: Duration,
 ) -> Either<(), ()> {
-    match (this.probe_result(), that.probe_result()) {
-        (ProbeResult::Measured(this), ProbeResult::Measured(that)) => {
-            return if this.saturating_sub(that) > selection_threshold {
-                Either::Right(())
-            } else {
-                Either::Left(())
-            };
-        }
-        (ProbeResult::Failed, ProbeResult::Measured(_)) => return Either::Right(()),
-        (ProbeResult::Measured(_), ProbeResult::Failed) => return Either::Left(()),
-        _ => (),
+    match measured_faster(this, that, selection_threshold) {
+        Some(true) => return Either::Right(()),
+        Some(false) => return Either::Left(()),
+        None => (),
     }
     let this_ip_addrs = this.ip_addrs();
     let that_ip_addrs = that.ip_addrs();
@@ -405,7 +510,7 @@ mod tests {
             };
             let expected_a = ipv4.ip_addrs();
             let a_ttl = ipv4.min_ttl().unwrap_or(0);
-            let handler = DnsMockMiddleware::mock(DnsDualStackIpSelectionMiddleware)
+            let handler = DnsMockMiddleware::mock(DnsDualStackIpSelectionMiddleware::default())
                 .with_result(a.clone(), Ok(ipv4))
                 .with_result(aaaa.clone(), Ok(ipv6))
                 .build(cfg);
@@ -438,7 +543,7 @@ mod tests {
             .with("dualstack-ip-prefer-ipv4 yes")
             .build()
             .unwrap();
-        let handler = DnsMockMiddleware::mock(DnsDualStackIpSelectionMiddleware)
+        let handler = DnsMockMiddleware::mock(DnsDualStackIpSelectionMiddleware::default())
             .with_aaaa_record("ipv6-only.example", "2001:db8::6".parse().unwrap())
             .build(cfg);
         let response = handler
@@ -460,7 +565,7 @@ mod tests {
         let a = Query::query("ipv4-only.example.".parse().unwrap(), RecordType::A);
         let ipv4 = DnsResponse::from_rdata(a.clone(), RData::A("192.0.2.4".parse().unwrap()))
             .with_probe_result(ProbeResult::Measured(Duration::from_millis(1)));
-        let handler = DnsMockMiddleware::mock(DnsDualStackIpSelectionMiddleware)
+        let handler = DnsMockMiddleware::mock(DnsDualStackIpSelectionMiddleware::default())
             .with_result(a.clone(), Ok(ipv4))
             .build(cfg);
         let response = handler
@@ -497,7 +602,7 @@ mod tests {
             let ipv6 =
                 DnsResponse::from_rdata(aaaa.clone(), RData::AAAA("2001:db8::6".parse().unwrap()))
                     .with_probe_result(ProbeResult::Measured(Duration::from_millis(1000)));
-            let handler = DnsMockMiddleware::mock(DnsDualStackIpSelectionMiddleware)
+            let handler = DnsMockMiddleware::mock(DnsDualStackIpSelectionMiddleware::default())
                 .with_result(a, Ok(ipv4))
                 .with_result(aaaa.clone(), Ok(ipv6))
                 .build(cfg);
@@ -512,6 +617,104 @@ mod tests {
             }
         }
     }
+    /// Unmeasured answers: the client gets the AAAA answer at once, and the same
+    /// query is sent once as a background query for the full comparison.
+    #[tokio::test]
+    async fn test_dualstack_unmeasured_answers_now_and_rechecks_in_background() {
+        let cfg = RuntimeConfig::builder()
+            .with("dualstack-ip-selection yes")
+            .with("speed-check-mode tcp:443")
+            .build()
+            .unwrap();
+        let a = Query::query("recheck.example.".parse().unwrap(), RecordType::A);
+        let aaaa = Query::query(a.name().clone(), RecordType::AAAA);
+        let ipv4 = DnsResponse::from_rdata(a.clone(), RData::A("192.0.2.4".parse().unwrap()));
+        let ipv6 =
+            DnsResponse::from_rdata(aaaa.clone(), RData::AAAA("2001:db8::6".parse().unwrap()));
+        let (mut rx, client) = crate::server::DnsHandle::mock();
+        let handler = DnsMockMiddleware::mock(DnsDualStackIpSelectionMiddleware::new(Some(client)))
+            .with_result(a, Ok(ipv4))
+            .with_result(aaaa.clone(), Ok(ipv6))
+            .build(cfg);
+
+        for _ in 0..2 {
+            let started = std::time::Instant::now();
+            let response = handler
+                .lookup(aaaa.name().clone(), RecordType::AAAA)
+                .await
+                .unwrap();
+            assert_eq!(
+                response.answers().len(),
+                1,
+                "the answer goes out unfiltered"
+            );
+            assert!(
+                started.elapsed() < Duration::from_millis(150),
+                "no probe in the foreground"
+            );
+        }
+
+        let (message, opts, _reply) = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("a background recheck is sent")
+            .unwrap();
+        assert!(opts.is_background);
+        let query_type = match message {
+            crate::dns::SerialMessage::Raw(message, ..) => message.queries()[0].query_type(),
+            crate::dns::SerialMessage::Bytes(bytes, ..) => {
+                crate::libdns::proto::op::Message::from_vec(&bytes)
+                    .unwrap()
+                    .queries()[0]
+                    .query_type()
+            }
+            crate::dns::SerialMessage::Reply(message, ..) => message.queries()[0].query_type(),
+        };
+        assert_eq!(query_type, RecordType::AAAA);
+        // The second lookup found the first recheck still in flight.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err(),
+            "only one recheck per name"
+        );
+    }
+
+    /// A background query never starts another background query.
+    #[tokio::test]
+    async fn test_dualstack_background_query_does_not_recheck() {
+        let cfg = RuntimeConfig::builder()
+            .with("dualstack-ip-selection yes")
+            .with("speed-check-mode tcp:443")
+            .build()
+            .unwrap();
+        let a = Query::query("bg.example.".parse().unwrap(), RecordType::A);
+        let aaaa = Query::query(a.name().clone(), RecordType::AAAA);
+        let ipv4 = DnsResponse::from_rdata(a.clone(), RData::A("192.0.2.4".parse().unwrap()))
+            .with_probe_result(ProbeResult::Measured(Duration::from_millis(1)));
+        let ipv6 =
+            DnsResponse::from_rdata(aaaa.clone(), RData::AAAA("2001:db8::6".parse().unwrap()))
+                .with_probe_result(ProbeResult::Measured(Duration::from_millis(500)));
+        let (mut rx, client) = crate::server::DnsHandle::mock();
+        let handler = DnsMockMiddleware::mock(DnsDualStackIpSelectionMiddleware::new(Some(client)))
+            .with_result(a, Ok(ipv4))
+            .with_result(aaaa.clone(), Ok(ipv6))
+            .build(cfg);
+        let opts = crate::config::ServerOpts {
+            is_background: true,
+            ..Default::default()
+        };
+        let response = handler.search(&aaaa.clone().into(), &opts).await.unwrap();
+        assert!(
+            response.answers().is_empty(),
+            "IPv4 is faster: AAAA is hidden"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn configured_detection_keeps_domain_and_group_overrides() {
         for (lines, expected) in [
