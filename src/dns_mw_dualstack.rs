@@ -173,10 +173,6 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError>
         // family and probe both.
         let server_opts = ctx.server_opts.clone();
         let background = server_opts.is_background;
-        let this = next.run(ctx, req);
-
-        let dual_task = futures::future::select(this, that).await;
-
         let this_no_records = || {
             debug!(
                 "dual stack IP selection: {} , choose {}",
@@ -193,68 +189,73 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError>
             Ok(response)
         };
 
-        match dual_task {
-            Either::Left((res, that)) => match res {
-                Ok(this) => {
-                    let that = if background {
-                        Ok(that.await)
-                    } else {
-                        that.timeout(selection_threshold).await
-                    };
+        // `None`: decide later, in a background query. The block ends the
+        // lookups' borrow of `ctx`.
+        let (result, that_faster) = {
+            let this = next.run(ctx, req);
 
-                    let that_faster = match that {
-                        Ok(Ok(that)) => {
-                            compare(
+            let dual_task = futures::future::select(this, that).await;
+
+            match dual_task {
+                Either::Left((res, that)) => match res {
+                    Ok(this) => {
+                        let that = if background {
+                            Ok(that.await)
+                        } else {
+                            that.timeout(selection_threshold).await
+                        };
+
+                        let that_faster = match that {
+                            Ok(Ok(that)) => {
+                                compare(
+                                    &this,
+                                    &that,
+                                    &speed_check_mode,
+                                    selection_threshold,
+                                    background,
+                                )
+                                .await
+                            }
+                            // The other family failed: nothing to prefer.
+                            Ok(Err(_)) => Some(false),
+                            // Not answered in time: compare in the background.
+                            Err(_) => None,
+                        };
+                        (Ok(this), that_faster)
+                    }
+                    Err(err) => (Err(err), Some(false)),
+                },
+                Either::Right((res, this)) => match res {
+                    Ok(that) => match this.await {
+                        Ok(this) => {
+                            let that_faster = compare(
                                 &this,
                                 &that,
                                 &speed_check_mode,
                                 selection_threshold,
                                 background,
                             )
-                            .await
+                            .await;
+                            (Ok(this), that_faster)
                         }
-                        // The other family failed: nothing to prefer.
-                        Ok(Err(_)) => Some(false),
-                        // Not answered in time: compare in the background.
-                        Err(_) => None,
-                    };
-
-                    match that_faster {
-                        Some(true) if prefer_that || matches!(query_type, AAAA) => {
-                            return this_no_records();
-                        }
-                        Some(_) => (),
-                        None => self.recheck_in_background(&server_opts, req),
-                    }
-
-                    Ok(this)
-                }
-                Err(err) => Err(err),
-            },
-            Either::Right((res, this)) => match res {
-                Ok(that) => match this.await {
-                    Ok(this) => {
-                        match compare(
-                            &this,
-                            &that,
-                            &speed_check_mode,
-                            selection_threshold,
-                            background,
-                        )
-                        .await
-                        {
-                            Some(true) if prefer_that || matches!(query_type, AAAA) => {
-                                return this_no_records();
-                            }
-                            Some(_) => (),
-                            None => self.recheck_in_background(&server_opts, req),
-                        }
-                        Ok(this)
-                    }
-                    Err(err) => Err(err),
+                        Err(err) => (Err(err), Some(false)),
+                    },
+                    Err(_) => (this.await, Some(false)),
                 },
-                Err(_) => this.await,
-            },
+            }
+        };
+
+        match that_faster {
+            Some(true) if prefer_that || matches!(query_type, AAAA) => this_no_records(),
+            Some(_) => result,
+            None => {
+                // The background query's compared answer must stay in the
+                // cache: drop the deferred probe of this lookup, which would
+                // otherwise store its fastest address over it.
+                drop(ctx.pending_speed_check.take());
+                self.recheck_in_background(&server_opts, req);
+                result
+            }
         }
     }
 }
@@ -677,6 +678,87 @@ mod tests {
                 .is_err(),
             "only one recheck per name"
         );
+    }
+
+    /// Upstream stand-in: answers A and AAAA without a probe result and, for
+    /// AAAA, leaves a deferred speed check whose sender the test keeps.
+    struct DeferredProbeUpstream {
+        checks: tokio::sync::mpsc::UnboundedSender<
+            tokio::sync::oneshot::Sender<Result<DnsResponse, DnsError>>,
+        >,
+    }
+
+    #[async_trait::async_trait]
+    impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for DeferredProbeUpstream {
+        async fn handle(
+            &self,
+            ctx: &mut DnsContext,
+            req: &DnsRequest,
+            _next: Next<'_, DnsContext, DnsRequest, DnsResponse, DnsError>,
+        ) -> Result<DnsResponse, DnsError> {
+            let query = req.query().original().clone();
+            ctx.source = LookupFrom::Server("default".to_string());
+            let rdata = match query.query_type() {
+                RecordType::A => RData::A("192.0.2.4".parse().unwrap()),
+                _ => {
+                    let (sender, receiver) = tokio::sync::oneshot::channel();
+                    self.checks.send(sender).unwrap();
+                    ctx.pending_speed_check.set(
+                        async move {
+                            receiver.await.unwrap_or_else(|_| {
+                                Err(crate::libdns::proto::ProtoErrorKind::Timeout.into())
+                            })
+                        }
+                        .boxed(),
+                    );
+                    RData::AAAA("2001:db8::6".parse().unwrap())
+                }
+            };
+            Ok(DnsResponse::new_with_max_ttl(
+                query.clone(),
+                vec![Record::from_rdata(query.name().clone(), 600, rdata)],
+            ))
+        }
+    }
+
+    /// When the comparison moves to a background query, the foreground lookup's
+    /// deferred probe is dropped: storing its fastest AAAA address would
+    /// overwrite the background query's answer in the cache.
+    #[tokio::test]
+    async fn test_dualstack_recheck_drops_the_deferred_probe() {
+        let cfg = std::sync::Arc::new(
+            RuntimeConfig::builder()
+                .with("dualstack-ip-selection yes")
+                .with("speed-check-mode tcp:443")
+                .with("prefetch-domain no")
+                .with("cache-persist no")
+                .build()
+                .unwrap(),
+        );
+        let (_cache_rx, cache_handle) = crate::server::DnsHandle::mock();
+        let (mut recheck_rx, recheck_handle) = crate::server::DnsHandle::mock();
+        let (checks_tx, mut checks) = tokio::sync::mpsc::unbounded_channel();
+        let handler = crate::dns_mw::DnsMiddlewareBuilder::new()
+            .with(crate::dns_mw_cache::DnsCacheMiddleware::new(
+                &cfg,
+                cache_handle,
+            ))
+            .with(DnsDualStackIpSelectionMiddleware::new(Some(recheck_handle)))
+            .with(DeferredProbeUpstream { checks: checks_tx })
+            .build(cfg);
+
+        let response = handler
+            .lookup("deferred.example.", RecordType::AAAA)
+            .await
+            .unwrap();
+        assert_eq!(response.answers().len(), 1);
+
+        let check = checks.recv().await.unwrap();
+        assert!(check.is_closed(), "the deferred probe was dropped");
+        tokio::time::timeout(Duration::from_secs(1), recheck_rx.recv())
+            .await
+            .expect("a background recheck is sent")
+            .unwrap();
     }
 
     /// A background query never starts another background query.
