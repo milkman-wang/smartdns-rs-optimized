@@ -149,6 +149,7 @@ pub enum ConfigItem {
     EdnsClientSubnet(IpNet),
     ExpandPtrFromAddress(bool),
     ForceAAAASOA(bool),
+    ForceNoCname(bool),
     ForceHTTPSSOA(bool),
     ForceQtypeSoa(RecordType),
     ForwardRule(ForwardRule),
@@ -258,6 +259,9 @@ impl std::fmt::Display for ConfigItem {
             ConfigItem::EdnsClientSubnet(_) => todo!(),
             ConfigItem::ExpandPtrFromAddress(_) => todo!(),
             ConfigItem::ForceAAAASOA(_) => todo!(),
+            ConfigItem::ForceNoCname(v) => {
+                write!(f, "force-no-CNAME {}", if *v { "yes" } else { "no" })?
+            }
             ConfigItem::ForceHTTPSSOA(_) => todo!(),
             ConfigItem::ForceQtypeSoa(_) => todo!(),
             ConfigItem::ForwardRule(rule) => {
@@ -488,6 +492,7 @@ fn parse_line<'a>(input: &'a str) -> IResult<&'a str, ConfigLine<'a>> {
     ));
 
     let group5 = alt((
+        map(config("force-no-CNAME"), ConfigItem::ForceNoCname),
         map(config("whitelist-ip"), ConfigItem::WhitelistIp),
         map(config("ip-set"), ConfigItem::IpSetProvider),
         map(config("ip-alias"), ConfigItem::IpAlias),

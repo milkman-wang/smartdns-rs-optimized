@@ -161,6 +161,8 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for NameServerMid
                 ctx.cfg().clone(),
                 speed_check_mode.clone(),
                 lookup_options,
+                ctx.cfg()
+                    .force_no_cname(ctx.server_opts.rule_group.as_deref().unwrap_or_default()),
             )
             .await;
             if let Some(rest) = rest {
@@ -190,6 +192,8 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for NameServerMid
                     .and_then(|rule| rule.speed_check_mode.as_ref())
                     .or_else(|| cfg.speed_check_mode()),
                 no_speed_check: ctx.server_opts.no_speed_check(),
+                force_no_cname: cfg
+                    .force_no_cname(ctx.server_opts.rule_group.as_deref().unwrap_or_default()),
                 ignore_ip: cfg.ignore_ip(),
                 blacklist_ip: cfg.blacklist_ip(),
                 whitelist_ip: cfg.whitelist_ip(),
@@ -361,6 +365,7 @@ async fn lookup_ip_answering_first(
     cfg: Arc<RuntimeConfig>,
     speed_check_mode: SpeedCheckModeList,
     lookup_options: LookupOptions,
+    force_no_cname: bool,
 ) -> (
     Result<DnsResponse, LookupError>,
     Option<BoxFuture<'static, Result<DnsResponse, LookupError>>>,
@@ -375,6 +380,7 @@ async fn lookup_ip_answering_first(
             response_strategy: ResponseMode::FastestIp,
             speed_check_mode: Some(&speed_check_mode),
             no_speed_check: false,
+            force_no_cname,
             ignore_ip: cfg.ignore_ip(),
             whitelist_ip: cfg.whitelist_ip(),
             blacklist_ip: cfg.blacklist_ip(),
@@ -410,6 +416,8 @@ struct LookupIpOptions<'a> {
     response_strategy: ResponseMode,
     speed_check_mode: Option<&'a SpeedCheckModeList>,
     no_speed_check: bool,
+    /// Drop CNAME records and answer addresses under the queried name.
+    force_no_cname: bool,
     ignore_ip: &'a IpSet,
     whitelist_ip: &'a IpSet,
     blacklist_ip: &'a IpSet,
@@ -884,7 +892,14 @@ async fn per_nameserver_lookup_ip(
         ..
     } = options;
 
-    if !whitelist_on && !blacklist_on && ignore_ip.is_empty() && ip_alias.is_empty() {
+    // The filtering below also drops CNAME records and names the addresses
+    // after the query, which is what force-no-CNAME asks for.
+    if !whitelist_on
+        && !blacklist_on
+        && ignore_ip.is_empty()
+        && ip_alias.is_empty()
+        && !options.force_no_cname
+    {
         return res;
     }
 
@@ -1065,6 +1080,16 @@ mod tests {
         blacklist: &IpSet,
         ignore: &IpSet,
     ) -> Result<DnsResponse, LookupError> {
+        filtered_lookup_opts(record_type, ip, blacklist, ignore, false).await
+    }
+
+    async fn filtered_lookup_opts(
+        record_type: RecordType,
+        ip: Option<IpAddr>,
+        blacklist: &IpSet,
+        ignore: &IpSet,
+        force_no_cname: bool,
+    ) -> Result<DnsResponse, LookupError> {
         use crate::config::NameServerInfo;
         use crate::dns_url::DnsUrl;
         use crate::libdns::proto::op::Message;
@@ -1104,6 +1129,7 @@ mod tests {
             response_strategy: ResponseMode::FastestResponse,
             speed_check_mode: None,
             no_speed_check: true,
+            force_no_cname,
             ignore_ip: ignore,
             whitelist_ip: &empty_ips,
             blacklist_ip: blacklist,
@@ -1148,6 +1174,25 @@ mod tests {
 
         assert!(!err.is_negative_response());
         assert!(!err.is_nx_domain());
+    }
+
+    /// force-no-CNAME: the upstream's CNAME chain is dropped and the address
+    /// answers for the queried name.
+    #[tokio::test]
+    async fn test_force_no_cname_drops_the_chain() {
+        let response = filtered_lookup_opts(
+            RecordType::A,
+            Some("192.0.2.1".parse().unwrap()),
+            &IpSet::default(),
+            &IpSet::default(),
+            true,
+        )
+        .await
+        .unwrap();
+        let answers = response.answers();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].record_type(), RecordType::A);
+        assert_eq!(answers[0].name().to_string(), "alias.example.");
     }
 
     #[tokio::test]
@@ -1226,6 +1271,7 @@ mod tests {
                 response_strategy: ResponseMode::FastestResponse,
                 speed_check_mode: None,
                 no_speed_check: true,
+                force_no_cname: false,
                 ignore_ip: &empty_ips,
                 whitelist_ip: &empty_ips,
                 blacklist_ip: &empty_ips,

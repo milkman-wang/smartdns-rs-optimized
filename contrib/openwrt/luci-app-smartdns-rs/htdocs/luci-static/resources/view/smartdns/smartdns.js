@@ -291,6 +291,11 @@ return view.extend({
 		o.default = o.enabled;
 		o.rmempty = false;
 
+		o = s.taboption('advanced', form.Flag, 'force_no_cname', _('Answer Without CNAME'),
+			_('Answers carry only addresses, named after the queried domain. Clients cannot follow a CNAME to the target names, which the domain rules do not cover.'));
+		o.default = o.disabled;
+		o.rmempty = false;
+
 		o = s.taboption('advanced', form.Value, 'num_workers', _('Worker Threads'));
 		o.datatype = 'range(1,128)';
 		o.placeholder = "2";

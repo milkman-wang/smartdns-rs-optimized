@@ -122,6 +122,10 @@ o = s:taboption("advanced", Flag, "dualstack_ip_selection", translate("Dual-stac
 o.default = "1"
 o.rmempty = false
 
+o = s:taboption("advanced", Flag, "force_no_cname", translate("Answer Without CNAME"), translate("Answers carry only addresses, named after the queried domain. Clients cannot follow a CNAME to the target names, which the domain rules do not cover."))
+o.default = "0"
+o.rmempty = false
+
 o = s:taboption("advanced", Flag, "prefetch_domain", translate("Domain Prefetch"))
 o.default = "0"
 
