@@ -39,6 +39,10 @@ pub struct RuleGroup {
     pub srv_records: SrvRecords,
 
     pub https_records: HttpsRecords,
+
+    /// force-no-CNAME: answer addresses under the queried name, without CNAME
+    /// records, as C SmartDNS does. Unset in a group: the default group's value.
+    pub force_no_cname: Option<bool>,
 }
 
 impl RuleGroup {
@@ -63,5 +67,6 @@ impl RuleGroup {
         self.srv_records.extend(other.srv_records);
         self.https_records.extend(other.https_records);
         self.nftsets.extend(other.nftsets);
+        self.force_no_cname = other.force_no_cname.or(self.force_no_cname);
     }
 }

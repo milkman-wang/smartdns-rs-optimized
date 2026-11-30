@@ -403,6 +403,14 @@ impl RuntimeConfig {
         self.speed_check_mode.as_ref()
     }
 
+    /// Whether answers for `group` carry no CNAME records (force-no-CNAME).
+    pub fn force_no_cname(&self, group: &str) -> bool {
+        self.rule_group(group)
+            .force_no_cname
+            .or(self.rule_group(DEFAULT_GROUP).force_no_cname)
+            .unwrap_or_default()
+    }
+
     /// force AAAA query return SOA
     #[inline]
     pub fn force_aaaa_soa(&self) -> bool {
@@ -1129,6 +1137,7 @@ impl RuntimeConfigBuilder {
                 ServeExpired(v) => self.cache.serve_expired = Some(v),
                 PrefetchDomain(v) => self.cache.prefetch_domain = Some(v),
                 ForceAAAASOA(v) => self.force_aaaa_soa = Some(v),
+                ForceNoCname(v) => rule_group.force_no_cname = Some(v),
                 ForceHTTPSSOA(v) => self.force_https_soa = Some(v),
                 DualstackIpAllowForceAAAA(v) => self.dualstack_ip_allow_force_aaaa = Some(v),
                 DualstackIpPreferIpv4(v) => self.dualstack_ip_prefer_ipv4 = Some(v),
@@ -1336,6 +1345,33 @@ mod tests {
     use crate::config::{BindAddr, HttpsBindAddrConfig, ServerOpts, SslConfig};
 
     use super::*;
+
+    #[test]
+    fn test_force_no_cname_is_scoped_to_its_group() {
+        let cfg = RuntimeConfig::builder()
+            .with("group-begin auto-direct")
+            .with("force-no-CNAME yes")
+            .with("group-end")
+            .build()
+            .unwrap();
+        assert!(cfg.force_no_cname("auto-direct"));
+        assert!(!cfg.force_no_cname(""));
+        assert!(!cfg.force_no_cname("other"));
+
+        let cfg = RuntimeConfig::builder()
+            .with("force-no-CNAME yes")
+            .with("group-begin keep")
+            .with("force-no-CNAME no")
+            .with("group-end")
+            .build()
+            .unwrap();
+        assert!(cfg.force_no_cname(""));
+        assert!(
+            cfg.force_no_cname("other"),
+            "an unset group follows the default group"
+        );
+        assert!(!cfg.force_no_cname("keep"));
+    }
 
     #[test]
     fn test_config_binds_dedup() {
