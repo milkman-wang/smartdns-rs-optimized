@@ -46,6 +46,7 @@ mock_value()
 		global.speed_check_mode) [ "${TEST_SPEED_MODE+x}" = x ] && printf '%s' "$TEST_SPEED_MODE" ;;
 		global.response_mode) [ "${TEST_RESPONSE_MODE+x}" = x ] && printf '%s' "$TEST_RESPONSE_MODE" ;;
 		global.dualstack_ip_selection) echo 1 ;;
+		global.force_no_cname) echo 1 ;;
 		global.serve_expired) echo 1 ;;
 		global.cache_persist) echo 1 ;;
 		global.cache_file) echo "$TEST_ROOT/etc/smartdns/smartdns.cache" ;;
@@ -235,6 +236,7 @@ assert_line 'cache-size -1'
 assert_line 'cache-mem-size 16MiB'
 assert_line 'max-query-limit 128'
 assert_line 'serve-expired-prefetch-time 300'
+assert_line 'force-no-CNAME yes'
 assert_line 'ipset /./#4:route4,#6:route6'
 assert_line 'ipset-timeout yes'
 assert_line 'domain home'

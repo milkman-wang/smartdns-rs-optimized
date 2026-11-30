@@ -1760,3 +1760,9 @@ msgstr "DNS 缓存已清空。"
 
 msgid "Clearing the DNS cache failed; see the system log."
 msgstr "清空 DNS 缓存失败，请查看系统日志。"
+
+msgid "Answer Without CNAME"
+msgstr "回答不带 CNAME"
+
+msgid "Answers carry only addresses, named after the queried domain. Clients cannot follow a CNAME to the target names, which the domain rules do not cover."
+msgstr "回答里只给地址，挂在查询的域名下。客户端拿不到 CNAME，就不会自己去查目标域名、绕开按域名写的规则。"

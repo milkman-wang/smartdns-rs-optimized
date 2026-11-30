@@ -621,6 +621,8 @@ load_global()
 		config_get value "$section" "$option"
 		[ -n "$value" ] && conf_append "$(printf '%s' "$option" | tr '_' '-')" "$value"
 	done
+	config_get_bool value "$section" force_no_cname 0
+	[ "$value" = 1 ] && conf_append force-no-CNAME yes
 
 	config_get value "$section" num_workers
 	[ -n "$value" ] && conf_append num-workers "$value"
