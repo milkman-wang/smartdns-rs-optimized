@@ -67,23 +67,23 @@ impl DnsContext {
         &self.server_opts
     }
 
+    /// The upstream group for this query, chosen as in C SmartDNS
+    /// (`_dns_server_setup_dns_group_name`): a domain rule's `-nameserver`
+    /// first, then the bind's `-group`, then `default`. A bind `-group` is
+    /// the fallback for names no rule routes; `-no-rule-nameserver` on the
+    /// bind is how to ignore the rules.
     pub fn server_group_name(&self) -> &str {
-        match self.server_opts().group() {
-            Some(n) => n,
-            None => {
-                let mut node = self.domain_rule.as_ref();
+        let mut node = self.domain_rule.as_ref();
 
-                while let Some(rule) = node {
-                    if let Some(name) = rule.nameserver.as_deref() {
-                        return name;
-                    }
-
-                    node = rule.zone();
-                }
-
-                "default"
+        while let Some(rule) = node {
+            if let Some(name) = rule.nameserver.as_deref() {
+                return name;
             }
+
+            node = rule.zone();
         }
+
+        self.server_opts().group().unwrap_or("default")
     }
 
     /// The `rr-ttl`, `rr-ttl-min` and `rr-ttl-max` limits for this query,
@@ -891,6 +891,38 @@ mod tests {
 
     fn limits(min: Option<u32>, max: Option<u32>) -> TtlLimits {
         TtlLimits { min, max }
+    }
+
+    #[test]
+    fn rule_nameserver_wins_over_bind_group_like_c() {
+        let cfg = Arc::new(
+            [
+                "domain-rules /listed.example/ -nameserver unicom",
+                "domain-rules /addr.listed.example/ -address #6",
+            ]
+            .iter()
+            .fold(RuntimeConfig::builder(), |builder, directive| {
+                builder.with(directive)
+            })
+            .build()
+            .unwrap(),
+        );
+        let group = |name: &str, bind_group: Option<&str>| {
+            let opts = ServerOpts {
+                group: bind_group.map(str::to_string),
+                ..Default::default()
+            };
+            let name: Name = name.parse().unwrap();
+            DnsContext::new(&name, cfg.clone(), opts)
+                .server_group_name()
+                .to_string()
+        };
+
+        assert_eq!(group("www.listed.example.", Some("China")), "unicom");
+        assert_eq!(group("www.addr.listed.example.", Some("China")), "unicom");
+        assert_eq!(group("other.example.", Some("China")), "China");
+        assert_eq!(group("other.example.", None), "default");
+        assert_eq!(group("www.listed.example.", None), "unicom");
     }
 
     #[test]

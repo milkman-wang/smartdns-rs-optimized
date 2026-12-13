@@ -248,8 +248,8 @@ struct Recheck<'a> {
 
 impl<'a> Recheck<'a> {
     /// The rule that chose `group_name` decides. A name whose own rule sets
-    /// `-nameserver` does not inherit a parent zone's recheck, and a bind
-    /// `-group` that overrides the rules turns the recheck off.
+    /// `-nameserver` does not inherit a parent zone's recheck, and a lookup
+    /// that asks another group than the rule's (mDNS) skips the recheck.
     fn find(domain_rule: Option<&'a DomainRuleTreeNode>, group_name: &str) -> Option<Self> {
         let mut node = domain_rule;
         while let Some(rule) = node {
@@ -2176,7 +2176,7 @@ mod tests {
         assert_eq!(find("www.addr.zone.example.", "remote"), recheck);
         assert_eq!(find("www.listed.example.", "remote"), None);
         assert_eq!(find("cn.example.", "china"), None);
-        // A bind -group that overrides the rules turns the recheck off.
+        // Asking another group than the rule's skips the recheck.
         assert_eq!(find("unlisted.example.", "china"), None);
     }
 }
