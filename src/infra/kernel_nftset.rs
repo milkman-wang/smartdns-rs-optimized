@@ -70,7 +70,10 @@ fn set_flags(reply: &[u8]) -> io::Result<u32> {
         let aligned = (length + 3) & !3;
         attrs = attrs.get(aligned..).unwrap_or_default();
     }
-    Err(io::Error::other("nftables response omits set flags"))
+    // The kernel writes NFTA_SET_FLAGS only when they are non-zero
+    // (nf_tables_fill_set), so a plain `type ipv4_addr` set, such as SSR+'s,
+    // comes back without it.
+    Ok(0)
 }
 
 fn elements(ip: IpAddr, flags: u32, timeout: u32) -> io::Result<Vec<u8>> {
@@ -272,6 +275,11 @@ mod tests {
         let mut reply = vec![1, 0, 0, 0];
         reply.extend(attribute(3, &20u32.to_be_bytes()));
         assert_eq!(set_flags(&reply).unwrap(), 20);
-        assert!(set_flags(&[0, 0, 0, 0]).is_err());
+        // A set without flags: the reply names the table and set only.
+        let mut plain = vec![1, 0, 0, 0];
+        plain.extend(attribute(1, b"ss_spec\0"));
+        plain.extend(attribute(2, b"whitelist_domain\0"));
+        assert_eq!(set_flags(&plain).unwrap(), 0);
+        assert!(set_flags(&[0, 0]).is_err());
     }
 }
