@@ -56,6 +56,9 @@ pub struct RuntimeConfig {
     /// List of IPs that will be accepted when nameserver is configured -whitelist-ip parameter
     whitelist_ip: Arc<IpSet>,
 
+    /// List of IPs an answer keeps over the others when it has any of them
+    prefer_ip: Arc<IpSet>,
+
     /// List of IPs that will be ignored
     ignore_ip: Arc<IpSet>,
 
@@ -381,6 +384,11 @@ impl RuntimeConfig {
     #[inline]
     pub fn whitelist_ip(&self) -> &Arc<IpSet> {
         &self.whitelist_ip
+    }
+    /// List of IPs an answer keeps over the others when it has any of them
+    #[inline]
+    pub fn prefer_ip(&self) -> &Arc<IpSet> {
+        &self.prefer_ip
     }
     /// List of IPs that will be ignored
     #[inline]
@@ -756,6 +764,7 @@ impl RuntimeConfigBuilder {
         let bogus_nxdomain = make_ip_set(&cfg.bogus_nxdomain);
         let blacklist_ip = make_ip_set(&cfg.blacklist_ip);
         let whitelist_ip = make_ip_set(&cfg.whitelist_ip);
+        let prefer_ip = make_ip_set(&cfg.prefer_ip);
         let ignore_ip = make_ip_set(&cfg.ignore_ip);
 
         // Only the ip-sets that recheck rules name are needed at query time.
@@ -946,6 +955,7 @@ impl RuntimeConfigBuilder {
             bogus_nxdomain,
             blacklist_ip,
             whitelist_ip,
+            prefer_ip,
             ignore_ip,
             recheck_ip_sets,
             ip_alias,
@@ -1183,6 +1193,7 @@ impl RuntimeConfigBuilder {
                 BlacklistIp(v) => self.blacklist_ip.push(v),
                 BogusNxDomain(v) => self.bogus_nxdomain.push(v),
                 WhitelistIp(v) => self.whitelist_ip.push(v),
+                PreferIp(v) => self.prefer_ip.push(v),
                 IgnoreIp(v) => self.ignore_ip.push(v),
                 CaFile(v) => self.ca_file = Some(v),
                 CaPath(v) => self.ca_path = Some(v),

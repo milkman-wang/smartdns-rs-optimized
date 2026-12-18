@@ -191,6 +191,7 @@ pub enum ConfigItem {
     SpeedMode(Option<SpeedCheckModeList>),
     TcpIdleTime(u64),
     WhitelistIp(IpOrSet),
+    PreferIp(IpOrSet),
     User(String),
     IpSetProvider(IpSetProvider),
     IpAlias(IpAlias),
@@ -307,6 +308,7 @@ impl std::fmt::Display for ConfigItem {
             ConfigItem::SpeedMode(_) => todo!(),
             ConfigItem::TcpIdleTime(_) => todo!(),
             ConfigItem::WhitelistIp(_) => todo!(),
+            ConfigItem::PreferIp(_) => todo!(),
             ConfigItem::User(_) => todo!(),
             ConfigItem::IpSetProvider(_) => todo!(),
             ConfigItem::IpAlias(_) => todo!(),
@@ -494,6 +496,7 @@ fn parse_line<'a>(input: &'a str) -> IResult<&'a str, ConfigLine<'a>> {
     let group5 = alt((
         map(config("force-no-CNAME"), ConfigItem::ForceNoCname),
         map(config("whitelist-ip"), ConfigItem::WhitelistIp),
+        map(config("prefer-ip"), ConfigItem::PreferIp),
         map(config("ip-set"), ConfigItem::IpSetProvider),
         map(config("ip-alias"), ConfigItem::IpAlias),
         map(NomParser::parse, ConfigItem::Listener),
@@ -649,6 +652,24 @@ mod tests {
             (
                 "",
                 ConfigItem::WhitelistIp(IpOrSet::Set("name".to_string())).into()
+            )
+        );
+    }
+
+    #[test]
+    fn test_parse_prefer_ip() {
+        assert_eq!(
+            parse_config("prefer-ip ip-set:cu").unwrap(),
+            (
+                "",
+                ConfigItem::PreferIp(IpOrSet::Set("cu".to_string())).into()
+            )
+        );
+        assert_eq!(
+            parse_config("prefer-ip 192.0.2.0/24").unwrap(),
+            (
+                "",
+                ConfigItem::PreferIp(IpOrSet::Net("192.0.2.0/24".parse().unwrap())).into()
             )
         );
     }
