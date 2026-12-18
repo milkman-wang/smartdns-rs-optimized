@@ -1,7 +1,7 @@
 name: OpenWrt SDK build
 description: >-
-  Build OpenWrt packages in ghcr.io/openwrt/sdk, caching the SDK archive and
-  the compiled rust/host toolchain. Reads the same environment as
+  Build OpenWrt packages in ghcr.io/openwrt/sdk, caching the compiled
+  rust/host toolchain. Reads the same environment as
   openwrt/gh-action-sdk (ARCH, PACKAGES, BUILD_LOG, V, NO_REFRESH_CHECK,
   NO_SHFMT_CHECK, IGNORE_ERRORS), plus DISABLE_PACKAGES to keep packages
   out of .config, and leaves bin/ and logs/ in the workspace.
@@ -27,13 +27,9 @@ runs:
         UPSTREAM_URLS: ${{ inputs.upstream-urls }}
       run: bash "$GITHUB_ACTION_PATH/host.sh" resolve
 
-    - name: Restore SDK archive
-      if: steps.image.outputs.bundled != 'true'
-      uses: actions/cache/restore@v6
-      with:
-        path: ${{ runner.temp }}/openwrt-sdk-archive
-        key: openwrt-sdk-archive-${{ steps.image.outputs.arch }}-${{ steps.resolve.outputs.sha256 }}
-
+    # The SDK archive is downloaded each time (about a minute) rather than
+    # cached: with it, main's caches outgrow the 10 GB repository limit and
+    # evict the rust/host builds, which take about an hour each to redo.
     - name: Download SDK archive
       id: fetch
       if: steps.image.outputs.bundled != 'true'
@@ -41,13 +37,6 @@ runs:
       env:
         UPSTREAM_URLS: ${{ inputs.upstream-urls }}
       run: bash "$GITHUB_ACTION_PATH/host.sh" fetch
-
-    - name: Save SDK archive
-      if: steps.image.outputs.bundled != 'true' && steps.fetch.outputs.downloaded == 'true'
-      uses: actions/cache/save@v6
-      with:
-        path: ${{ runner.temp }}/openwrt-sdk-archive
-        key: openwrt-sdk-archive-${{ steps.image.outputs.arch }}-${{ steps.fetch.outputs.sha256 }}
 
     - name: Prepare feeds and packages
       id: prepare
@@ -69,8 +58,13 @@ runs:
         RUST_CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
       run: bash "$GITHUB_ACTION_PATH/host.sh" rust
 
+    # Only main saves: a pull request can restore main's caches but not
+    # another pull request's, so its copies would only crowd main's out.
     - name: Save rust/host
-      if: steps.prepare.outputs.rust-key != '' && steps.rust-cache.outputs.cache-hit != 'true'
+      if: >-
+        steps.prepare.outputs.rust-key != '' &&
+        steps.rust-cache.outputs.cache-hit != 'true' &&
+        github.event_name != 'pull_request'
       uses: actions/cache/save@v6
       with:
         path: ${{ runner.temp }}/openwrt-rust-host
