@@ -32,6 +32,11 @@ use tokio::sync::Notify;
 use tokio::sync::RwLock;
 use tokio::time::sleep;
 
+/// The longest a serve-expired refresh that other expired hits wait on (with
+/// prefer-ip) may take: an upstream timeout, the wait for a late preferred
+/// answer, and the probes.
+const COALESCED_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub struct DnsCacheMiddleware {
     cfg: Arc<RuntimeConfig>,
     cache: Arc<DnsCache>,
@@ -193,15 +198,20 @@ impl DnsCacheMiddleware {
     /// background, then replaces the entry the client was served from with
     /// the answer for the fastest address. The name server middleware limits
     /// how many run at once.
+    ///
+    /// With prefer-ip the selection may wait seconds for a slow upstream, so
+    /// it only replaces, and only unmarks, the entry it started from: a newer
+    /// answer cached meanwhile stays.
     fn finish_speed_check(
         &self,
         ctx: &DnsContext,
         query: &Query,
         lookup: BoxFuture<'static, Result<DnsResponse, DnsError>>,
     ) {
-        if !self.cache.begin_refresh(query) {
+        let Some(started_from) = self.cache.begin_refresh_entry(query) else {
             return;
-        }
+        };
+        let guarded = !ctx.cfg().prefer_ip().is_empty();
         let cfg = ctx.cfg().clone();
         let ttl_limits = ctx.rr_ttl_limits();
         let cache = self.cache.clone();
@@ -219,14 +229,28 @@ impl DnsCacheMiddleware {
                 && !crate::dns_mw_bogus::has_bogus_address(&cfg, &lookup)
             {
                 let ttl = ttl_limits.apply(lookup.min_ttl().unwrap_or(0));
-                cache.insert_response(lookup, Instant::now(), ttl, &server_group_name);
+                if guarded {
+                    cache.insert_response_if_current(
+                        lookup,
+                        Instant::now(),
+                        ttl,
+                        &server_group_name,
+                        started_from,
+                    );
+                } else {
+                    cache.insert_response(lookup, Instant::now(), ttl, &server_group_name);
+                }
                 if cfg.prefetch_domain() {
                     prefetch_notify
                         .notify_after(Duration::from_secs(ttl as u64))
                         .await;
                 }
             }
-            cache.end_refresh(&query);
+            if guarded {
+                cache.end_refresh_if_current(&query, started_from);
+            } else {
+                cache.end_refresh(&query);
+            }
         });
     }
 }
@@ -273,13 +297,42 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for DnsCacheMiddl
                         }
                         CacheStatus::Expired if ctx.cfg().serve_expired() && !no_serve_expired => {
                             // start backgroud query
-                            {
+                            //
+                            // With prefer-ip a refresh may wait seconds for a
+                            // slow upstream, so expired hits share one refresh
+                            // through the entry's refresh mark instead of
+                            // queueing one each.
+                            let coalesce = !ctx.cfg().prefer_ip().is_empty();
+                            let refreshing = if coalesce {
+                                self.cache.begin_expired_refresh(query)
+                            } else {
+                                None
+                            };
+                            if !coalesce || refreshing.is_some() {
                                 let mut opts = ctx.server_opts.clone();
                                 opts.is_background = true;
                                 let client = self.client.with_new_opt(opts);
                                 let query = query.clone();
+                                let cache = refreshing.map(|entry| (self.cache.clone(), entry));
                                 tokio::spawn(async move {
-                                    client.send(query).await;
+                                    match cache {
+                                        // Bounded, so a stalled upstream cannot
+                                        // keep the mark, and with it every
+                                        // later refresh, forever. A refresh
+                                        // that stored its answer has already
+                                        // replaced the marked entry.
+                                        Some((cache, entry)) => {
+                                            let _ = tokio::time::timeout(
+                                                COALESCED_REFRESH_TIMEOUT,
+                                                client.send(query.clone()),
+                                            )
+                                            .await;
+                                            cache.end_expired_refresh(&query, entry);
+                                        }
+                                        None => {
+                                            client.send(query).await;
+                                        }
+                                    }
                                 });
                             }
 
@@ -325,6 +378,18 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for DnsCacheMiddl
                             ttl,
                             ctx.server_group_name(),
                         );
+                        // With prefer-ip, a cached negative first answer does
+                        // not cancel the selection: a slower upstream may
+                        // still give a preferred address, which then replaces
+                        // the entry. The entry's refresh mark keeps it to one
+                        // selection. A negative answer that is not cached has
+                        // no entry to mark, so its selection is dropped, as
+                        // without prefer-ip.
+                        if let Some(speed_check) = speed_check
+                            && !ctx.cfg().prefer_ip().is_empty()
+                        {
+                            self.finish_speed_check(ctx, query, speed_check);
+                        }
                     }
                     return Ok(lookup);
                 }
@@ -601,6 +666,30 @@ impl DnsCache {
         ttl: u32,
         name_server_group: &str,
     ) {
+        self.insert_response_when(response, now, ttl, name_server_group, None);
+    }
+
+    /// Inserts only if the entry for the query is still the one
+    /// `begin_refresh_entry` marked (`started_from`).
+    fn insert_response_if_current(
+        &self,
+        response: DnsResponse,
+        now: Instant,
+        ttl: u32,
+        name_server_group: &str,
+        started_from: Instant,
+    ) -> bool {
+        self.insert_response_when(response, now, ttl, name_server_group, Some(started_from))
+    }
+
+    fn insert_response_when(
+        &self,
+        response: DnsResponse,
+        now: Instant,
+        ttl: u32,
+        name_server_group: &str,
+        only_replacing: Option<Instant>,
+    ) -> bool {
         let valid_until = now + Duration::from_secs(ttl as u64);
         let mut lookup = response.with_valid_until(valid_until);
         if lookup.name_server_group() != Some(name_server_group) {
@@ -611,6 +700,15 @@ impl DnsCache {
         {
             // Publish the entry before returning, so the next query can use it.
             let mut cache = self.cache.lock().unwrap();
+            // Identity alone: a failed older prefetch may have cleared the
+            // mark of this very entry.
+            if let Some(started_from) = only_replacing
+                && cache
+                    .peek(&query)
+                    .is_none_or(|entry| entry.valid_until != started_from)
+            {
+                return false;
+            }
             let mut usage = self.memory_usage.load(Ordering::Relaxed);
             if let Some(previous) = cache.get_mut(&query) {
                 usage = usage.saturating_sub(previous.memory_usage());
@@ -633,6 +731,7 @@ impl DnsCache {
             }
             self.memory_usage.store(usage, Ordering::Relaxed);
         }
+        true
     }
 
     /// Based on the query, see if there are any records available
@@ -737,13 +836,56 @@ impl DnsCache {
     /// Marks an entry as being refreshed. Returns false when the entry is
     /// missing or a refresh or prefetch is already running for it.
     fn begin_refresh(&self, query: &Query) -> bool {
+        self.begin_refresh_entry(query).is_some()
+    }
+
+    /// As `begin_refresh`, and identifies the marked entry (by its expiry,
+    /// which each insertion sets) for `insert_response_if_current` and
+    /// `end_refresh_if_current`.
+    fn begin_refresh_entry(&self, query: &Query) -> Option<Instant> {
         let mut cache = self.cache.lock().unwrap();
         match cache.peek_mut(query) {
             Some(entry) if !entry.is_in_prefetching => {
                 entry.is_in_prefetching = true;
-                true
+                Some(entry.valid_until)
             }
-            _ => false,
+            _ => None,
+        }
+    }
+
+    /// Marks an expired entry as being refreshed for expired hits (prefer-ip).
+    /// The mark is its own, apart from prefetch and deferred selections, so
+    /// their refreshes neither block nor end it. Returns the entry's identity,
+    /// or `None` when one is already running for this entry.
+    fn begin_expired_refresh(&self, query: &Query) -> Option<Instant> {
+        let mut cache = self.cache.lock().unwrap();
+        match cache.peek_mut(query) {
+            Some(entry) if !entry.is_expired_refreshing => {
+                entry.is_expired_refreshing = true;
+                Some(entry.valid_until)
+            }
+            _ => None,
+        }
+    }
+
+    /// Releases the mark of `begin_expired_refresh`, if the entry is still
+    /// the one marked: a newer entry starts without it.
+    fn end_expired_refresh(&self, query: &Query, started_from: Instant) {
+        let mut cache = self.cache.lock().unwrap();
+        if let Some(entry) = cache.peek_mut(query)
+            && entry.valid_until == started_from
+        {
+            entry.is_expired_refreshing = false;
+        }
+    }
+
+    /// Releases the mark only if the entry is still the one marked.
+    fn end_refresh_if_current(&self, query: &Query, started_from: Instant) {
+        let mut cache = self.cache.lock().unwrap();
+        if let Some(entry) = cache.peek_mut(query)
+            && entry.valid_until == started_from
+        {
+            entry.is_in_prefetching = false;
         }
     }
 
@@ -855,6 +997,8 @@ struct DnsCacheEntry {
     memory_usage: usize,
     valid_until: Instant,
     is_in_prefetching: bool,
+    /// A serve-expired refresh that expired hits share (prefer-ip).
+    is_expired_refreshing: bool,
     retry_prefetch_at: Option<Instant>,
     stats: DnsCacheStats,
     reply_ttl: Option<u32>,
@@ -900,6 +1044,7 @@ impl DnsCacheEntry {
             data,
             valid_until,
             is_in_prefetching: false,
+            is_expired_refreshing: false,
             retry_prefetch_at: None,
             stats: DnsCacheStats::new(),
             reply_ttl: None,
@@ -1730,6 +1875,171 @@ mod tests {
         assert_eq!(
             DnsRequest::try_from(message).unwrap().query().original(),
             &query
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prefer_ip_coalesces_expired_hit_refreshes() {
+        use crate::dns_mw::DnsMiddlewareBuilder;
+
+        let cfg = Arc::new(
+            RuntimeConfig::builder()
+                .with("prefer-ip 198.51.100.0/24")
+                .build()
+                .unwrap(),
+        );
+        let (mut background_rx, background_handle) = DnsHandle::mock();
+        let cache_middleware = DnsCacheMiddleware::new(&cfg, background_handle);
+        let query = Query::query("coalesce.example.".parse().unwrap(), RecordType::A);
+        let record = Record::from_rdata(
+            query.name().clone(),
+            30,
+            RData::A("192.0.2.1".parse().unwrap()),
+        );
+        cache_middleware.cache().insert_response(
+            DnsResponse::new_with_max_ttl(query.clone(), [record]),
+            Instant::now() - Duration::from_secs(31),
+            30,
+            "default",
+        );
+        let handler = DnsMiddlewareBuilder::new()
+            .with(cache_middleware)
+            .with(CountingUpstream {
+                queries: Arc::new(AtomicUsize::new(0)),
+            })
+            .build(cfg);
+
+        handler
+            .lookup(query.name().clone(), RecordType::A)
+            .await
+            .unwrap();
+        let held = tokio::time::timeout(Duration::from_millis(300), background_rx.recv())
+            .await
+            .expect("the first expired hit refreshes")
+            .unwrap();
+        handler
+            .lookup(query.name().clone(), RecordType::A)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), background_rx.recv())
+                .await
+                .is_err(),
+            "a second expired hit shares the running refresh"
+        );
+        // The refresh ends (here without an answer): the mark is released.
+        drop(held);
+        sleep(Duration::from_millis(50)).await;
+        handler
+            .lookup(query.name().clone(), RecordType::A)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), background_rx.recv())
+                .await
+                .is_ok(),
+            "a later expired hit refreshes again"
+        );
+    }
+
+    #[test]
+    fn test_expired_refresh_mark_is_its_own_and_per_entry() {
+        let cache = DnsCache::new(10, true, 0, 5);
+        let query = Query::query("expired-mark.example.".parse().unwrap(), RecordType::A);
+        let answer = |ip: &str| {
+            DnsResponse::new_with_max_ttl(
+                query.clone(),
+                [Record::from_rdata(
+                    query.name().clone(),
+                    60,
+                    RData::A(ip.parse().unwrap()),
+                )],
+            )
+        };
+        let now = Instant::now();
+        cache.insert_response(answer("192.0.2.1"), now, 60, "default");
+        // A prefetch or deferred selection does not block it.
+        assert!(cache.begin_refresh(&query));
+        let started_from = cache.begin_expired_refresh(&query).unwrap();
+        assert!(
+            cache.begin_expired_refresh(&query).is_none(),
+            "one at a time"
+        );
+
+        // A newer entry is cached and its own expired refresh starts; the
+        // older refresh ending leaves that mark alone.
+        cache.insert_response(
+            answer("198.51.100.1"),
+            now + Duration::from_secs(1),
+            60,
+            "default",
+        );
+        assert!(cache.begin_expired_refresh(&query).is_some());
+        cache.end_expired_refresh(&query, started_from);
+        assert!(cache.begin_expired_refresh(&query).is_none());
+    }
+
+    #[test]
+    fn test_guarded_refresh_keeps_a_newer_entry() {
+        let cache = DnsCache::new(10, true, 0, 5);
+        let query = Query::query("guarded.example.".parse().unwrap(), RecordType::A);
+        let answer = |ip: &str| {
+            DnsResponse::new_with_max_ttl(
+                query.clone(),
+                [Record::from_rdata(
+                    query.name().clone(),
+                    60,
+                    RData::A(ip.parse().unwrap()),
+                )],
+            )
+        };
+        let now = Instant::now();
+        cache.insert_response(answer("192.0.2.1"), now, 60, "default");
+        let started_from = cache.begin_refresh_entry(&query).unwrap();
+
+        // A newer answer is cached, and its own refresh starts.
+        cache.insert_response(
+            answer("198.51.100.1"),
+            now + Duration::from_secs(1),
+            60,
+            "default",
+        );
+        assert!(cache.begin_refresh(&query));
+
+        // The older refresh neither replaces the newer entry nor unmarks it.
+        assert!(!cache.insert_response_if_current(
+            answer("192.0.2.9"),
+            now + Duration::from_secs(2),
+            60,
+            "default",
+            started_from,
+        ));
+        cache.end_refresh_if_current(&query, started_from);
+        let (current, _) = cache.get(&query, now + Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            current.ip_addrs(),
+            vec!["198.51.100.1".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert!(
+            !cache.begin_refresh(&query),
+            "the newer refresh keeps its mark"
+        );
+
+        // A refresh whose own entry lost its mark (a failed older prefetch
+        // cleared it) still replaces that entry.
+        let started_from = now + Duration::from_secs(1) + Duration::from_secs(60);
+        cache.finish_prefetch(&query, now);
+        assert!(cache.insert_response_if_current(
+            answer("198.51.100.2"),
+            now + Duration::from_secs(4),
+            60,
+            "default",
+            started_from,
+        ));
+        let (current, _) = cache.get(&query, now + Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            current.ip_addrs(),
+            vec!["198.51.100.2".parse::<std::net::IpAddr>().unwrap()]
         );
     }
 

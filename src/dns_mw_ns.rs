@@ -96,7 +96,14 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for NameServerMid
 
         // skip nameserver rule
         if ctx.server_opts.no_rule_nameserver() {
-            return client.lookup(name.clone(), lookup_options).await;
+            let mut res = client.lookup(name.clone(), lookup_options).await;
+            if rtype.is_ip_addr()
+                && !req.is_dnssec()
+                && let Ok(answer) = &mut res
+            {
+                keep_preferred_ips(answer, ctx.cfg().prefer_ip());
+            }
+            return res;
         }
 
         let group_name = ctx.server_group_name().to_string();
@@ -197,12 +204,18 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for NameServerMid
                 ignore_ip: cfg.ignore_ip(),
                 blacklist_ip: cfg.blacklist_ip(),
                 whitelist_ip: cfg.whitelist_ip(),
+                prefer_ip: cfg.prefer_ip(),
+                refresh: false,
                 ip_alias: cfg.ip_alias(),
                 lookup_options,
             };
 
             if ctx.server_opts.is_background {
                 opts.response_strategy = ResponseMode::FastestIp;
+                // With prefer-ip a refresh (prefetch, serve-expired) waits as
+                // long as the first lookup's deferred selection, so a
+                // preferred address that comes late is not refreshed away.
+                opts.refresh = true;
             }
 
             let res = lookup_ip(name_server.deref(), name.clone(), &opts).await;
@@ -384,6 +397,8 @@ async fn lookup_ip_answering_first(
             ignore_ip: cfg.ignore_ip(),
             whitelist_ip: cfg.whitelist_ip(),
             blacklist_ip: cfg.blacklist_ip(),
+            prefer_ip: cfg.prefer_ip(),
+            refresh: false,
             ip_alias: cfg.ip_alias(),
             lookup_options,
         };
@@ -397,6 +412,8 @@ async fn lookup_ip_answering_first(
             &speed_check_mode,
             query_tasks,
             Some(first_tx),
+            options.prefer_ip,
+            false,
         )
         .await
     }
@@ -421,6 +438,12 @@ struct LookupIpOptions<'a> {
     ignore_ip: &'a IpSet,
     whitelist_ip: &'a IpSet,
     blacklist_ip: &'a IpSet,
+    /// `prefer-ip`: when any answer has one of these addresses, only they
+    /// are probed and answered.
+    prefer_ip: &'a IpSet,
+    /// A background refresh (prefetch, serve-expired): with prefer-ip it
+    /// waits for slower upstreams up to `PREFERRED_ANSWER_WAIT`.
+    refresh: bool,
     ip_alias: &'a IpMap<Arc<[IpAddr]>>,
     lookup_options: LookupOptions,
 }
@@ -484,9 +507,33 @@ async fn lookup_ip(
     if query_tasks.is_empty() {
         return Err(ProtoErrorKind::NoConnections.into());
     }
+    // A signed answer keeps its addresses: prefer-ip does not apply.
+    let prefer_ip = if options.is_dnssec {
+        &*NO_PREFERRED_IPS
+    } else {
+        options.prefer_ip
+    };
 
-    select_ip_response(name, response_strategy, speed_check_mode, query_tasks).await
+    select_ip_response_reporting_first(
+        name,
+        response_strategy,
+        speed_check_mode,
+        query_tasks,
+        None,
+        prefer_ip,
+        options.refresh,
+    )
+    .await
 }
+
+/// How long a selection that no client waits on (the deferred speed check of
+/// `fastest-response`, a background refresh) gives slower upstreams after the
+/// first answer when prefer-ip is set: about a UDP upstream's own timeout, so
+/// a late preferred answer still counts and a stalled upstream (a DoH stream
+/// without a response timeout) cannot hold the selection forever.
+const PREFERRED_ANSWER_WAIT: Duration = Duration::from_secs(5);
+
+static NO_PREFERRED_IPS: std::sync::LazyLock<IpSet> = std::sync::LazyLock::new(IpSet::default);
 
 // Once an upstream has answered, a slow peer must not hold the response until its
 // full network timeout. Keep a short window for competing answers, including a
@@ -496,11 +543,25 @@ fn limit_remaining_queries<'a>(
     received_response: &mut bool,
     response: &Result<DnsResponse, LookupError>,
 ) {
+    limit_remaining_queries_to(
+        tasks,
+        received_response,
+        response,
+        Duration::from_millis(200),
+    );
+}
+
+fn limit_remaining_queries_to<'a>(
+    tasks: &mut Vec<BoxFuture<'a, Result<DnsResponse, LookupError>>>,
+    received_response: &mut bool,
+    response: &Result<DnsResponse, LookupError>,
+    window: Duration,
+) {
     if *received_response || !is_valid_response(response) {
         return;
     }
     *received_response = true;
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+    let deadline = tokio::time::Instant::now() + window;
     *tasks = std::mem::take(tasks)
         .into_iter()
         .map(|task| {
@@ -531,22 +592,46 @@ async fn select_ip_response(
     speed_check_mode: &[SpeedCheckMode],
     query_tasks: Vec<BoxFuture<'_, Result<DnsResponse, LookupError>>>,
 ) -> Result<DnsResponse, LookupError> {
-    select_ip_response_reporting_first(name, response_strategy, speed_check_mode, query_tasks, None)
-        .await
+    select_ip_response_reporting_first(
+        name,
+        response_strategy,
+        speed_check_mode,
+        query_tasks,
+        None,
+        &IpSet::default(),
+        false,
+    )
+    .await
 }
 
 /// With `FastestIp`, `first_response` receives the answer `fastest-response`
 /// would return, the first valid answer or the last one when none is valid,
 /// while the selection goes on and waits for every upstream.
+///
+/// With a non-empty `prefer_ip`, the speed check picks among the preferred
+/// addresses whenever any upstream gave one, and falls back to the others only
+/// when none did. The first answer is not held for a preferred one: it goes out
+/// as before, and the selection that follows decides what the cache keeps.
+/// `first-ping` runs as `fastest-ip`, since the first address to answer a probe
+/// may not be a preferred one.
 async fn select_ip_response_reporting_first(
     name: Name,
     response_strategy: ResponseMode,
     speed_check_mode: &[SpeedCheckMode],
     mut query_tasks: Vec<BoxFuture<'_, Result<DnsResponse, LookupError>>>,
     mut first_response: Option<oneshot::Sender<Result<DnsResponse, LookupError>>>,
+    prefer_ip: &IpSet,
+    refresh: bool,
 ) -> Result<DnsResponse, LookupError> {
     use ResponseMode::*;
     use futures_util::future::select_all;
+
+    let prefers = !prefer_ip.is_empty();
+    let response_strategy = if prefers && response_strategy == FirstPing {
+        FastestIp
+    } else {
+        response_strategy
+    };
 
     let reports_first = first_response.is_some();
     debug_assert!(!reports_first || response_strategy == FastestIp);
@@ -649,6 +734,7 @@ async fn select_ip_response_reporting_first(
             let mut ip_addr_stats = HashMap::new();
 
             let mut fastest_ip: Option<PingOutput> = None;
+            let mut fastest_preferred: Option<PingOutput> = None;
 
             loop {
                 #[allow(clippy::type_complexity)]
@@ -685,18 +771,28 @@ async fn select_ip_response_reporting_first(
                         }
                     }
                 };
-
-                if let Some(Ok(out)) = ping_res
-                    && match fastest_ip.as_ref() {
-                        Some(t) => out.elapsed() < t.elapsed(),
-                        None => true,
+                if let Some(Ok(out)) = ping_res {
+                    let slot = if prefers && prefer_ip.contains(&out.dest().ip_addr()) {
+                        &mut fastest_preferred
+                    } else {
+                        &mut fastest_ip
+                    };
+                    if slot.as_ref().is_none_or(|t| out.elapsed() < t.elapsed()) {
+                        *slot = Some(out);
                     }
-                {
-                    fastest_ip = Some(out);
                 }
 
                 if let Some(res) = query_res {
-                    if reports_first {
+                    if prefers && (reports_first || refresh) {
+                        // No client waits on this selection: give a late
+                        // preferred answer time, but not forever.
+                        limit_remaining_queries_to(
+                            &mut query_tasks,
+                            &mut received_response,
+                            &res,
+                            PREFERRED_ANSWER_WAIT,
+                        );
+                    } else if reports_first {
                         // The caller gets the first valid answer at once, so
                         // a slower upstream only delays the speed check.
                         received_response |= is_valid_response(&res);
@@ -735,6 +831,13 @@ async fn select_ip_response_reporting_first(
                         }
                     }
                 }
+            }
+
+            if prefers && ip_addr_stats.keys().any(|ip| prefer_ip.contains(ip)) {
+                // A preferred address that failed its probe still beats one
+                // that is not preferred.
+                ip_addr_stats.retain(|ip, _| prefer_ip.contains(ip));
+                fastest_ip = fastest_preferred;
             }
 
             match fastest_ip {
@@ -871,6 +974,51 @@ async fn multi_mode_ping(
     Err(PingError::Timeout)
 }
 
+/// Applies prefer-ip to one upstream's answer. Dropping addresses from a
+/// signed answer would break the RRSIG over the address RRset.
+#[inline]
+fn with_preferred_ips(
+    mut res: Result<DnsResponse, LookupError>,
+    options: &LookupIpOptions<'_>,
+) -> Result<DnsResponse, LookupError> {
+    if !options.prefer_ip.is_empty()
+        && !options.is_dnssec
+        && let Ok(answer) = &mut res
+    {
+        keep_preferred_ips(answer, options.prefer_ip);
+    }
+    res
+}
+
+/// Drops the addresses not in `prefer_ip` from an answer that has one in it.
+/// An answer with nothing to drop is left as it is, not rewritten.
+fn keep_preferred_ips(answer: &mut DnsResponse, prefer_ip: &IpSet) {
+    if prefer_ip.is_empty() {
+        return;
+    }
+    let (mut preferred, mut other) = (false, false);
+    for ip in answer
+        .answers()
+        .iter()
+        .filter_map(|record| record.data().ip_addr())
+    {
+        if prefer_ip.contains(&ip) {
+            preferred = true;
+        } else {
+            other = true;
+        }
+    }
+    if !(preferred && other) {
+        return;
+    }
+    answer.answers_mut().retain(|record| {
+        record
+            .data()
+            .ip_addr()
+            .is_none_or(|ip| prefer_ip.contains(&ip))
+    });
+}
+
 async fn per_nameserver_lookup_ip(
     server: &NameServer,
     name: Name,
@@ -900,7 +1048,7 @@ async fn per_nameserver_lookup_ip(
         && ip_alias.is_empty()
         && !options.force_no_cname
     {
-        return res;
+        return with_preferred_ips(res, options);
     }
 
     // Set when an address is dropped by the blacklist: the answer is then
@@ -997,7 +1145,7 @@ async fn per_nameserver_lookup_ip(
             *lookup.answers_mut() = answers;
             lookup.set_valid_until_max();
 
-            Ok(lookup)
+            with_preferred_ips(Ok(lookup), options)
         }
         Err(err) => Err(err),
     }
@@ -1006,6 +1154,8 @@ async fn per_nameserver_lookup_ip(
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
+
+    static NO_PREFER: std::sync::LazyLock<IpSet> = std::sync::LazyLock::new(IpSet::default);
 
     use crate::libdns::proto::op::Query;
     use crate::libdns::proto::rr::rdata::opt::ClientSubnet;
@@ -1133,6 +1283,8 @@ mod tests {
             ignore_ip: ignore,
             whitelist_ip: &empty_ips,
             blacklist_ip: blacklist,
+            prefer_ip: &empty_ips,
+            refresh: false,
             ip_alias: &empty_aliases,
             lookup_options: LookupOptions {
                 record_type,
@@ -1275,6 +1427,8 @@ mod tests {
                 ignore_ip: &empty_ips,
                 whitelist_ip: &empty_ips,
                 blacklist_ip: &empty_ips,
+                prefer_ip: &empty_ips,
+                refresh: false,
                 ip_alias: &empty_aliases,
                 lookup_options: LookupOptions {
                     record_type,
@@ -1540,6 +1694,139 @@ mod tests {
         );
     }
 
+    fn prefer(net: &str) -> IpSet {
+        IpSet::new([net.parse().unwrap()])
+    }
+
+    fn ips(list: &[&str]) -> Vec<IpAddr> {
+        list.iter().map(|ip| ip.parse().unwrap()).collect()
+    }
+
+    fn speed_test_name() -> Name {
+        "speed-test.example.".parse().unwrap()
+    }
+
+    #[test]
+    fn test_prefer_ip_trims_a_mixed_answer() {
+        let cu = prefer("198.51.100.0/24");
+        let mut answer = speed_test_response(&["192.0.2.1", "198.51.100.1"], RecordType::A);
+        keep_preferred_ips(&mut answer, &cu);
+        assert_eq!(answer.ip_addrs(), ips(&["198.51.100.1"]));
+
+        let mut answer = speed_test_response(&["192.0.2.1", "192.0.2.2"], RecordType::A);
+        keep_preferred_ips(&mut answer, &cu);
+        assert_eq!(answer.ip_addrs(), ips(&["192.0.2.1", "192.0.2.2"]));
+    }
+
+    #[tokio::test]
+    async fn test_prefer_ip_fastest_response_does_not_wait_for_a_preferred_answer() {
+        let tasks = vec![
+            async { Ok(speed_test_response(&["192.0.2.1"], RecordType::A)) }.boxed(),
+            async {
+                sleep(Duration::from_secs(5)).await;
+                Ok(speed_test_response(&["198.51.100.1"], RecordType::A))
+            }
+            .boxed(),
+        ];
+        let started = tokio::time::Instant::now();
+        let res = select_ip_response_reporting_first(
+            speed_test_name(),
+            ResponseMode::FastestResponse,
+            &[],
+            tasks,
+            None,
+            &prefer("198.51.100.0/24"),
+            false,
+        )
+        .await;
+        assert_eq!(res.unwrap().ip_addrs(), ips(&["192.0.2.1"]));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn test_prefer_ip_first_answer_goes_out_and_the_selection_prefers() {
+        let tasks = vec![
+            async { Ok(speed_test_response(&["192.0.2.1"], RecordType::A)) }.boxed(),
+            async {
+                sleep(Duration::from_millis(500)).await;
+                Ok(speed_test_response(&["198.51.100.1"], RecordType::A))
+            }
+            .boxed(),
+        ];
+        let cu = prefer("198.51.100.0/24");
+        let started = tokio::time::Instant::now();
+        let (first_tx, first_rx) = oneshot::channel();
+        let (reported, selected) = tokio::join!(
+            async {
+                let reported = first_rx.await.unwrap();
+                (reported, started.elapsed())
+            },
+            select_ip_response_reporting_first(
+                speed_test_name(),
+                ResponseMode::FastestIp,
+                &[],
+                tasks,
+                Some(first_tx),
+                &cu,
+                false,
+            )
+        );
+        let (reported, reported_after) = reported;
+        assert_eq!(reported.unwrap().ip_addrs(), ips(&["192.0.2.1"]));
+        assert!(reported_after < Duration::from_millis(200));
+        assert_eq!(
+            selected.unwrap().ip_addrs(),
+            ips(&["198.51.100.1"]),
+            "the selection waits for every upstream and keeps the preferred address"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prefer_ip_speed_check_picks_a_preferred_address() {
+        // 127.0.0.1 answers the probe; 127.0.0.2 does not (nothing listens
+        // there), yet it is the preferred one.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let modes = [SpeedCheckMode::Tcp(listener.local_addr().unwrap().port())];
+        for mode in [ResponseMode::FastestIp, ResponseMode::FirstPing] {
+            let tasks = vec![
+                async { Ok(speed_test_response(&["127.0.0.1"], RecordType::A)) }.boxed(),
+                async { Ok(speed_test_response(&["127.0.0.2"], RecordType::A)) }.boxed(),
+            ];
+            let res = select_ip_response_reporting_first(
+                speed_test_name(),
+                mode,
+                &modes,
+                tasks,
+                None,
+                &prefer("127.0.0.2/32"),
+                false,
+            )
+            .await;
+            assert_eq!(res.unwrap().ip_addrs(), ips(&["127.0.0.2"]), "{mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prefer_ip_speed_check_without_one_is_unchanged() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let modes = [SpeedCheckMode::Tcp(listener.local_addr().unwrap().port())];
+        let tasks = vec![
+            async { Ok(speed_test_response(&["127.0.0.2"], RecordType::A)) }.boxed(),
+            async { Ok(speed_test_response(&["127.0.0.1"], RecordType::A)) }.boxed(),
+        ];
+        let res = select_ip_response_reporting_first(
+            speed_test_name(),
+            ResponseMode::FastestIp,
+            &modes,
+            tasks,
+            None,
+            &prefer("198.51.100.0/24"),
+            false,
+        )
+        .await;
+        assert_eq!(res.unwrap().ip_addrs(), ips(&["127.0.0.1"]));
+    }
+
     #[tokio::test]
     async fn test_fastest_ip_reports_the_first_answer_while_probing() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1572,7 +1859,9 @@ mod tests {
                 ResponseMode::FastestIp,
                 &modes,
                 tasks,
-                Some(first_tx)
+                Some(first_tx),
+                &NO_PREFER,
+                false,
             )
         );
         assert_eq!(
@@ -1599,6 +1888,8 @@ mod tests {
             &modes,
             vec![async { Ok(answer) }.boxed()],
             Some(first_tx),
+            &NO_PREFER,
+            false,
         )
         .boxed();
 
@@ -1644,6 +1935,8 @@ mod tests {
             &[SpeedCheckMode::Ping],
             tasks,
             Some(first_tx),
+            &IpSet::default(),
+            false,
         )
         .await;
         assert!(result.is_err());
@@ -1969,6 +2262,229 @@ mod tests {
             }
         });
         (addr, queries)
+    }
+
+    #[tokio::test]
+    async fn test_prefer_ip_background_refresh_waits_for_every_upstream() {
+        // A preferred address that comes later than the short window after
+        // the first answer: a refresh with prefer-ip waits for it, a plain
+        // fastest-ip selection does not.
+        for (refresh, expected) in [(true, "198.51.100.1"), (false, "192.0.2.1")] {
+            let tasks = vec![
+                async { Ok(speed_test_response(&["192.0.2.1"], RecordType::A)) }.boxed(),
+                async {
+                    sleep(Duration::from_millis(350)).await;
+                    Ok(speed_test_response(&["198.51.100.1"], RecordType::A))
+                }
+                .boxed(),
+            ];
+            let res = select_ip_response_reporting_first(
+                speed_test_name(),
+                ResponseMode::FastestIp,
+                &[],
+                tasks,
+                None,
+                &prefer("198.51.100.0/24"),
+                refresh,
+            )
+            .await;
+            assert_eq!(
+                res.unwrap().ip_addrs(),
+                ips(&[expected]),
+                "refresh: {refresh}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prefer_ip_refresh_gives_up_on_a_stalled_upstream() {
+        let tasks = vec![
+            async { Ok(speed_test_response(&["192.0.2.1"], RecordType::A)) }.boxed(),
+            futures::future::pending().boxed(),
+        ];
+        let started = tokio::time::Instant::now();
+        let res = tokio::time::timeout(
+            PREFERRED_ANSWER_WAIT + Duration::from_secs(2),
+            select_ip_response_reporting_first(
+                speed_test_name(),
+                ResponseMode::FastestIp,
+                &[],
+                tasks,
+                None,
+                &prefer("198.51.100.0/24"),
+                true,
+            ),
+        )
+        .await
+        .expect("the wait for a preferred answer is bounded");
+        assert_eq!(res.unwrap().ip_addrs(), ips(&["192.0.2.1"]));
+        assert!(started.elapsed() >= PREFERRED_ANSWER_WAIT - Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn test_prefer_ip_leaves_dnssec_answers_whole() {
+        use crate::config::NameServerInfo;
+        use crate::dns_url::DnsUrl;
+
+        let (addr, _) = table_upstream(&[
+            ("signed.example.", "192.0.2.1"),
+            ("signed.example.", "198.51.100.1"),
+        ])
+        .await;
+        let url: DnsUrl = format!("udp://{addr}").parse().unwrap();
+        let server = NameServer::new(NameServerInfo::from(url), None, None, None, None).unwrap();
+        let cu = prefer("198.51.100.0/24");
+        let empty_ips = IpSet::default();
+        let empty_aliases = IpMap::default();
+        for (is_dnssec, expected) in [
+            (true, &["192.0.2.1", "198.51.100.1"][..]),
+            (false, &["198.51.100.1"][..]),
+        ] {
+            let options = LookupIpOptions {
+                response_strategy: ResponseMode::FastestResponse,
+                speed_check_mode: None,
+                no_speed_check: true,
+                force_no_cname: false,
+                ignore_ip: &empty_ips,
+                whitelist_ip: &empty_ips,
+                blacklist_ip: &empty_ips,
+                prefer_ip: &cu,
+                refresh: false,
+                ip_alias: &empty_aliases,
+                lookup_options: LookupOptions {
+                    record_type: RecordType::A,
+                    is_dnssec,
+                    ..Default::default()
+                },
+            };
+            let name: Name = "signed.example.".parse().unwrap();
+            let mut got = per_nameserver_lookup_ip(&server, name, &options)
+                .await
+                .unwrap()
+                .ip_addrs();
+            got.sort();
+            assert_eq!(got, ips(expected), "is_dnssec: {is_dnssec}");
+        }
+    }
+
+    /// A UDP upstream that answers every A query after `delay_ms`, with `ip`,
+    /// or with NODATA (and an SOA when `soa`) when `ip` is `None`.
+    async fn scripted_upstream(ip: Option<&str>, soa: bool, delay_ms: u64) -> std::net::SocketAddr {
+        use crate::libdns::proto::op::Message;
+
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        let ip: Option<IpAddr> = ip.map(|ip| ip.parse().unwrap());
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 4096];
+            loop {
+                let Ok((len, peer)) = socket.recv_from(&mut buffer).await else {
+                    continue;
+                };
+                let Ok(request) = Message::from_vec(&buffer[..len]) else {
+                    continue;
+                };
+                let mut response = request.to_response();
+                response.set_recursion_available(true);
+                if let Some(query) = request.queries().first()
+                    && query.query_type() == RecordType::A
+                {
+                    match ip {
+                        Some(ip) => {
+                            response.add_answer(Record::from_rdata(
+                                query.name().clone(),
+                                600,
+                                RData::from(ip),
+                            ));
+                        }
+                        None if soa => {
+                            response.add_authority(Record::from_rdata(
+                                query.name().clone(),
+                                600,
+                                RData::SOA(
+                                    <crate::libdns::proto::rr::rdata::SOA as crate::dns::DefaultSOA>::default_soa(),
+                                ),
+                            ));
+                        }
+                        None => (),
+                    }
+                }
+                let socket = socket.clone();
+                tokio::spawn(async move {
+                    sleep(Duration::from_millis(delay_ms)).await;
+                    let _ = socket.send_to(&response.to_vec().unwrap(), peer).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn test_prefer_ip_negative_first_answer_keeps_the_selection() {
+        use crate::dns_mw::DnsMiddlewareBuilder;
+        use crate::dns_mw_cache::DnsCacheMiddleware;
+        use crate::server::DnsHandle;
+
+        // With prefer-ip, the preferred address that comes after a cached
+        // NODATA (one with an SOA) replaces it in the cache. Without prefer-ip,
+        // or when the NODATA has no SOA and so no cache entry, it stands.
+        for soa in [true, false] {
+            for preferred in [true, false] {
+                let probe_target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let nodata = scripted_upstream(None, soa, 0).await;
+                let late = scripted_upstream(Some("127.0.0.1"), false, 50).await;
+                let mut directives = vec![
+                    "response-mode fastest-response".to_string(),
+                    format!(
+                        "speed-check-mode tcp:{}",
+                        probe_target.local_addr().unwrap().port()
+                    ),
+                    "dualstack-ip-selection no".to_string(),
+                    "prefetch-domain no".to_string(),
+                    "cache-persist no".to_string(),
+                    format!("server {nodata}"),
+                    format!("server {late}"),
+                ];
+                if preferred {
+                    directives.push("prefer-ip 127.0.0.1/32".to_string());
+                }
+                let cfg = directives
+                    .iter()
+                    .fold(RuntimeConfig::builder(), |builder, directive| {
+                        builder.with(directive)
+                    })
+                    .build()
+                    .unwrap();
+                let cfg = Arc::new(cfg);
+                let (_background, background_handle) = DnsHandle::mock();
+                let handler = DnsMiddlewareBuilder::new()
+                    .with(DnsCacheMiddleware::new(&cfg, background_handle))
+                    .with(NameServerMiddleware::new(cfg.create_dns_client().await))
+                    .build(cfg);
+                let name: Name = "late.example.".parse().unwrap();
+                let first = handler.lookup(name.clone(), RecordType::A).await.unwrap();
+                assert_eq!(first.response_code(), ResponseCode::NoError);
+                assert!(first.ip_addrs().is_empty(), "the first answer is NODATA");
+                let late_ip: IpAddr = "127.0.0.1".parse().unwrap();
+                let cached = tokio::time::timeout(Duration::from_secs(1), async {
+                    loop {
+                        if let Ok(res) = handler.lookup(name.clone(), RecordType::A).await
+                            && res.ip_addrs() == [late_ip]
+                        {
+                            break;
+                        }
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .is_ok();
+                assert_eq!(
+                    cached,
+                    preferred && soa,
+                    "soa: {soa}, prefer-ip: {preferred}"
+                );
+            }
+        }
     }
 
     /// Cache and name server middlewares over a `remote` and a `china`

@@ -135,6 +135,9 @@ pub struct Config {
     /// List of IPs that will be accepted when nameserver is configured -whitelist-ip parameter
     pub whitelist_ip: Vec<IpOrSet>,
 
+    /// List of IPs an answer keeps over the others when it has any of them
+    pub prefer_ip: Vec<IpOrSet>,
+
     /// List of IPs that will be ignored
     pub ignore_ip: Vec<IpOrSet>,
 

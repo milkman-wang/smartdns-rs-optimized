@@ -246,7 +246,12 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError>
         };
 
         match that_faster {
-            Some(true) if prefer_that || matches!(query_type, AAAA) => this_no_records(),
+            Some(true) if prefer_that || matches!(query_type, AAAA) => {
+                // The NODATA kept for the other family must stay in the
+                // cache: drop the deferred probe of this lookup.
+                drop(ctx.pending_speed_check.take());
+                this_no_records()
+            }
             Some(_) => result,
             None => {
                 // The background query's compared answer must stay in the
@@ -355,15 +360,22 @@ async fn prefer_ipv4(
         ));
         Ok(response)
     };
-    match select(ipv4, ipv6).await {
-        Either::Left((Some(ttl), _)) => nodata(ttl),
-        Either::Left((None, ipv6)) => ipv6.await,
-        Either::Right((response, ipv4)) => {
-            if let Some(ttl) = ipv4.await {
-                nodata(ttl)
-            } else {
-                response
-            }
+    let preferred_ipv4 = match select(ipv4, ipv6).await {
+        Either::Left((Some(ttl), _)) => Err(ttl),
+        Either::Left((None, ipv6)) => Ok(ipv6.await),
+        Either::Right((response, ipv4)) => match ipv4.await {
+            Some(ttl) => Err(ttl),
+            None => Ok(response),
+        },
+    };
+    match preferred_ipv4 {
+        Ok(response) => response,
+        Err(ttl) => {
+            // The NODATA kept for the IPv4 preference must stay in the cache:
+            // drop the deferred probe of the AAAA lookup, which would
+            // otherwise store its fastest address over it.
+            drop(ctx.pending_speed_check.take());
+            nodata(ttl)
         }
     }
 }
@@ -686,6 +698,7 @@ mod tests {
         checks: tokio::sync::mpsc::UnboundedSender<
             tokio::sync::oneshot::Sender<Result<DnsResponse, DnsError>>,
         >,
+        a: std::net::Ipv4Addr,
     }
 
     #[async_trait::async_trait]
@@ -699,7 +712,7 @@ mod tests {
             let query = req.query().original().clone();
             ctx.source = LookupFrom::Server("default".to_string());
             let rdata = match query.query_type() {
-                RecordType::A => RData::A("192.0.2.4".parse().unwrap()),
+                RecordType::A => RData::A(self.a.into()),
                 _ => {
                     let (sender, receiver) = tokio::sync::oneshot::channel();
                     self.checks.send(sender).unwrap();
@@ -744,7 +757,10 @@ mod tests {
                 cache_handle,
             ))
             .with(DnsDualStackIpSelectionMiddleware::new(Some(recheck_handle)))
-            .with(DeferredProbeUpstream { checks: checks_tx })
+            .with(DeferredProbeUpstream {
+                checks: checks_tx,
+                a: "192.0.2.4".parse().unwrap(),
+            })
             .build(cfg);
 
         let response = handler
@@ -759,6 +775,48 @@ mod tests {
             .await
             .expect("a background recheck is sent")
             .unwrap();
+    }
+
+    /// The NODATA that keeps the IPv4 preference must stay in the cache, so the
+    /// AAAA lookup's deferred probe is dropped (with prefer-ip, a cached
+    /// negative answer would otherwise let it store an IPv6 address).
+    #[tokio::test]
+    async fn test_prefer_ipv4_drops_the_deferred_aaaa_probe() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = std::sync::Arc::new(
+            RuntimeConfig::builder()
+                .with("dualstack-ip-prefer-ipv4 yes")
+                .with(&format!(
+                    "speed-check-mode tcp:{}",
+                    listener.local_addr().unwrap().port()
+                ))
+                .with("prefer-ip 127.0.0.0/8")
+                .with("prefetch-domain no")
+                .with("cache-persist no")
+                .build()
+                .unwrap(),
+        );
+        let (_cache_rx, cache_handle) = crate::server::DnsHandle::mock();
+        let (checks_tx, mut checks) = tokio::sync::mpsc::unbounded_channel();
+        let handler = crate::dns_mw::DnsMiddlewareBuilder::new()
+            .with(crate::dns_mw_cache::DnsCacheMiddleware::new(
+                &cfg,
+                cache_handle,
+            ))
+            .with(DnsDualStackIpSelectionMiddleware::new(None))
+            .with(DeferredProbeUpstream {
+                checks: checks_tx,
+                a: "127.0.0.1".parse().unwrap(),
+            })
+            .build(cfg);
+
+        let response = handler
+            .lookup("prefer-v4.example.", RecordType::AAAA)
+            .await
+            .unwrap();
+        assert!(response.answers().is_empty(), "the IPv4 preference holds");
+        let check = checks.recv().await.unwrap();
+        assert!(check.is_closed(), "the deferred probe was dropped");
     }
 
     /// A background query never starts another background query.
