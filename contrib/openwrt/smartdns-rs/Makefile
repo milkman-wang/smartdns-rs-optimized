@@ -16,7 +16,6 @@ PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)$(if $(BUILD_VARIANT),-$(BUILD_VARIANT))/
 PKG_MAINTAINER:=SmartDNS-rs contributors
 PKG_LICENSE:=GPL-3.0-only
 PKG_LICENSE_FILES:=LICENSE
-PKG_BUILD_DEPENDS:=rust/host
 PKG_BUILD_PARALLEL:=1
 
 # Avoid desktop-only service management, the resolver CLI, and self-update.
@@ -28,7 +27,23 @@ endif
 
 include $(INCLUDE_DIR)/package.mk
 
-include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
+# OpenWrt 25.12 and newer ship rust-package.mk in the build system, which
+# builds with its own Rust toolchain (prebuilt by default since 2026-12-17) or
+# rust/host as configured; the packages feed then hides rust/host users
+# (RUST_ARCH_DEPENDS requires !USE_RUST_TOOLCHAIN). OpenWrt 24.10 only has the
+# feed's rust-package.mk and rust/host.
+ifneq ($(wildcard $(INCLUDE_DIR)/rust-package.mk),)
+  include $(INCLUDE_DIR)/rust-package.mk
+  SMARTDNS_RUST_DEPENDS=$(RUST_PKG_DEPENDS)
+  # The build system's rust-package.mk builds --offline from a vendor tarball.
+  # This source has no vendor/ and a git dependency (rustls-pki-types), so let
+  # Cargo fetch the locked crates, as the feed's rust-package.mk does.
+  CARGO_PKG_ARGS:=$(filter-out --offline,$(CARGO_PKG_ARGS))
+else
+  PKG_BUILD_DEPENDS+=rust/host
+  include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
+  SMARTDNS_RUST_DEPENDS=$(RUST_ARCH_DEPENDS)
+endif
 
 # OpenWrt's pentium4 target is compiled through Rust's i586 target, whose
 # conservative defaults omit SSE/SSE2. Test the resolved Rust target after
@@ -55,7 +70,7 @@ define Package/smartdns-rs
   # The default provider owns the conflict, so LuCI can select the WebUI
   # alternative without a reverse Kconfig dependency through smartdns-rs.
   CONFLICTS:=smartdns smartdns-rs-webui
-  DEPENDS:=$(RUST_ARCH_DEPENDS) +ca-bundle
+  DEPENDS:=$(SMARTDNS_RUST_DEPENDS) +ca-bundle
 endef
 
 define Package/smartdns-rs-webui
