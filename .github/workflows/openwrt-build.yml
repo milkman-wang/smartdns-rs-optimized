@@ -105,16 +105,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch:
-          - aarch64_cortex-a53
-          - aarch64_cortex-a72
-          - aarch64_generic
-          - arm_cortex-a7_neon-vfpv4
-          - arm_cortex-a15_neon-vfpv4
-          - i386_pentium4
-          - mips_24kc
-          - mipsel_24kc
-          - x86_64
+        # A pull request builds one 64-bit ARM, one 32-bit big-endian and one
+        # x86 target; main, which publishes, and manual runs build them all.
+        arch: ${{ fromJSON(github.event_name == 'pull_request' && '["aarch64_cortex-a53","mips_24kc","x86_64"]' || '["aarch64_cortex-a53","aarch64_cortex-a72","aarch64_generic","arm_cortex-a7_neon-vfpv4","arm_cortex-a15_neon-vfpv4","i386_pentium4","mips_24kc","mipsel_24kc","x86_64"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -180,16 +173,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch:
-          - aarch64_cortex-a53
-          - aarch64_cortex-a72
-          - aarch64_generic
-          - arm_cortex-a7_neon-vfpv4
-          - arm_cortex-a15_neon-vfpv4
-          - i386_pentium4
-          - mips_24kc
-          - mipsel_24kc
-          - x86_64
+        # A pull request builds one 64-bit ARM, one 32-bit big-endian and one
+        # x86 target; main, which publishes, and manual runs build them all.
+        arch: ${{ fromJSON(github.event_name == 'pull_request' && '["aarch64_cortex-a53","mips_24kc","x86_64"]' || '["aarch64_cortex-a53","aarch64_cortex-a72","aarch64_generic","arm_cortex-a7_neon-vfpv4","arm_cortex-a15_neon-vfpv4","i386_pentium4","mips_24kc","mipsel_24kc","x86_64"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
