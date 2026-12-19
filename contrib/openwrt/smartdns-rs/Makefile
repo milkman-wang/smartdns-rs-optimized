@@ -35,6 +35,10 @@ include $(INCLUDE_DIR)/package.mk
 ifneq ($(wildcard $(INCLUDE_DIR)/rust-package.mk),)
   include $(INCLUDE_DIR)/rust-package.mk
   SMARTDNS_RUST_DEPENDS=$(RUST_PKG_DEPENDS)
+  # The build system's rust-package.mk builds --offline from a vendor tarball.
+  # This source has no vendor/ and a git dependency (rustls-pki-types), so let
+  # Cargo fetch the locked crates, as the feed's rust-package.mk does.
+  CARGO_PKG_ARGS:=$(filter-out --offline,$(CARGO_PKG_ARGS))
 else
   PKG_BUILD_DEPENDS+=rust/host
   include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
