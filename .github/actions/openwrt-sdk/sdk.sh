@@ -105,8 +105,12 @@ prepare() {
 
 	# Cache identity for rust/host: the SDK toolchain plus everything OpenWrt
 	# hashes into the rust/host stamps (the package files and stamp rules).
+	# An SDK that builds with the build system's Rust toolchain (snapshot since
+	# 2026-12-17) does not use rust/host, so there is nothing to build or cache.
 	rm -f .ci-rust-key
-	if [ -L package/feeds/packages/rust ] && [ -f "$RUST_DIR/Makefile" ]; then
+	if grep -q '^CONFIG_USE_RUST_TOOLCHAIN=y' .config; then
+		echo "SDK builds with the build system's Rust toolchain; rust/host not needed"
+	elif [ -L package/feeds/packages/rust ] && [ -f "$RUST_DIR/Makefile" ]; then
 		local version toolchain digest
 		version=$(sed -n 's/^PKG_VERSION:=//p' "$RUST_DIR/Makefile")
 		toolchain=$(basename "$(find staging_dir -maxdepth 1 -name 'toolchain-*' -print -quit)")
@@ -180,8 +184,13 @@ packages() {
 
 	local pkg ret=0
 	for pkg in $PACKAGES; do
+		# Every package listed here is meant for every architecture of the
+		# matrix; one left out of .config means its dependencies are not met
+		# (as when OpenWrt changed how Rust packages build), not an
+		# unsupported architecture. Fail here instead of uploading only logs.
 		if ! grep -m1 -qE "(^|/)$pkg$" enabled-package-subdirs.txt; then
-			echo "::warning file=$pkg::Skipping $pkg due to unsupported architecture"
+			echo "::error file=$pkg::$pkg is not enabled in .config for $ARCH: its dependencies are not met"
+			ret=1
 			continue
 		fi
 
