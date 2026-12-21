@@ -370,8 +370,8 @@ fn deferred_speed_check_mode<'a>(
 
 /// Returns the first valid upstream answer, as `fastest-response` does, and
 /// the rest of the same lookup, which goes on as `fastest-ip`: it waits for the
-/// other upstreams, probes every address and resolves to the answer for the
-/// fastest one. No upstream is queried twice.
+/// other upstreams, probes the addresses (`PROBES_PER_PREFIX`) and resolves to
+/// the answer for the fastest one. No upstream is queried twice.
 async fn lookup_ip_answering_first(
     server: Arc<NameServerGroup>,
     name: Name,
@@ -639,6 +639,7 @@ async fn select_ip_response_reporting_first(
     let mut ok_tasks = vec![];
     let mut err_tasks = vec![];
     let mut probe_result = None;
+    let mut probes = ProbeSampler::default();
 
     let selected_ip = match response_strategy {
         FirstPing => {
@@ -687,8 +688,9 @@ async fn select_ip_response_reporting_first(
                 match query_res {
                     Some(v) => match v {
                         Ok(lookup) => {
-                            let ip_addrs = lookup.ip_addrs();
+                            let mut ip_addrs = lookup.ip_addrs();
                             ok_tasks.push(lookup);
+                            ip_addrs.retain(|ip| probes.admit(ip, false));
                             if !ip_addrs.is_empty() {
                                 ping_tasks.push(
                                     multi_mode_ping_fastest(
@@ -813,14 +815,17 @@ async fn select_ip_response_reporting_first(
 
                             for ip_addr in &ip_addrs {
                                 *ip_addr_stats.entry(*ip_addr).or_insert_with(|| {
-                                    ping_tasks.push(
-                                        multi_mode_ping(
-                                            name.clone(),
-                                            *ip_addr,
-                                            speed_check_mode.to_vec(),
-                                        )
-                                        .boxed(),
-                                    );
+                                    let preferred = prefers && prefer_ip.contains(ip_addr);
+                                    if probes.admit(ip_addr, preferred) {
+                                        ping_tasks.push(
+                                            multi_mode_ping(
+                                                name.clone(),
+                                                *ip_addr,
+                                                speed_check_mode.to_vec(),
+                                            )
+                                            .boxed(),
+                                        );
+                                    }
                                     0u8
                                 }) += 1;
                             }
@@ -871,9 +876,15 @@ async fn select_ip_response_reporting_first(
                 // original name on cold lookups as it already does from cache.
                 record.set_name(name.clone());
                 res.add_answer(record);
-                return Ok(res.with_probe_result(
-                    probe_result.map_or(ProbeResult::Failed, ProbeResult::Measured),
-                ));
+                // A fallback the sampler skipped was never probed: say so,
+                // so dual-stack selection and the no-speed sets do not take
+                // it for one that failed.
+                let probe = match probe_result {
+                    Some(elapsed) => ProbeResult::Measured(elapsed),
+                    None if probes.probed.contains(&selected_ip) => ProbeResult::Failed,
+                    None => ProbeResult::Unchecked,
+                };
+                return Ok(res.with_probe_result(probe));
             }
         }
         unreachable!()
@@ -885,6 +896,42 @@ async fn select_ip_response_reporting_first(
             Some(err) => Err(err),
             None => unreachable!(),
         },
+    }
+}
+
+/// Addresses in one /24 (IPv4) or /64 (IPv6) are one site: their delays
+/// differ by little. Probing dozens of them at once, as the answers of
+/// several ECS upstreams (prefer-ip) give, trips the ICMP rate limits of CDN
+/// networks: most pings go unanswered and each falls back to a TCP
+/// connection. A selection probes this many addresses per prefix.
+const PROBES_PER_PREFIX: u8 = 2;
+
+/// Picks the addresses a selection probes; see `PROBES_PER_PREFIX`.
+#[derive(Default)]
+struct ProbeSampler {
+    probed: std::collections::HashSet<IpAddr>,
+    /// Probes per prefix, preferred (prefer-ip) addresses apart, so others
+    /// in the same prefix cannot use up their share.
+    per_prefix: HashMap<(u128, bool), u8>,
+}
+
+impl ProbeSampler {
+    fn admit(&mut self, ip: &IpAddr, preferred: bool) -> bool {
+        if self.probed.contains(ip) {
+            return false;
+        }
+        let prefix = match ip {
+            IpAddr::V4(v4) => (u32::from(*v4) & 0xffff_ff00) as u128,
+            // Odd, unlike every IPv4 key, whose low 8 bits are clear.
+            IpAddr::V6(v6) => (u128::from(*v6) & !((1u128 << 64) - 1)) | 1,
+        };
+        let count = self.per_prefix.entry((prefix, preferred)).or_default();
+        if *count >= PROBES_PER_PREFIX {
+            return false;
+        }
+        *count += 1;
+        self.probed.insert(*ip);
+        true
     }
 }
 
@@ -1604,7 +1651,9 @@ mod tests {
     async fn test_speed_response_first_ping_continues_after_failed_probe_group() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let modes = [SpeedCheckMode::Tcp(listener.local_addr().unwrap().port())];
-        let answer = speed_test_response(&["127.0.0.2", "127.0.0.3"], RecordType::A);
+        // Other /24s than the answer that follows, which a selection would
+        // otherwise not probe after two in its prefix (`PROBES_PER_PREFIX`).
+        let answer = speed_test_response(&["127.0.1.2", "127.0.2.3"], RecordType::A);
         let name = answer.query().name().clone();
         let tasks = vec![
             async { Ok(answer) }.boxed(),
@@ -1621,6 +1670,64 @@ mod tests {
             response.ip_addrs(),
             vec!["127.0.0.1".parse::<IpAddr>().unwrap()]
         );
+    }
+
+    #[test]
+    fn test_probe_sampler_takes_two_per_prefix() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mut probes = ProbeSampler::default();
+        assert!(probes.admit(&ip("192.0.2.1"), false));
+        assert!(!probes.admit(&ip("192.0.2.1"), false));
+        assert!(probes.admit(&ip("192.0.2.2"), false));
+        assert!(!probes.admit(&ip("192.0.2.3"), false));
+        // A preferred address has its own share of the prefix.
+        assert!(probes.admit(&ip("192.0.2.4"), true));
+        assert!(probes.admit(&ip("198.51.100.1"), false));
+        assert!(probes.admit(&ip("2001:db8::1"), false));
+        assert!(probes.admit(&ip("2001:db8::2:1"), false));
+        assert!(!probes.admit(&ip("2001:db8::ffff:1"), false));
+        assert!(probes.admit(&ip("2001:db8:0:1::1"), false));
+        // IPv6 keys never meet IPv4 ones: ::1 and 0.0.0.1 both admitted.
+        assert!(probes.admit(&ip("0.0.0.1"), false));
+        assert!(probes.admit(&ip("::1"), false));
+    }
+
+    #[tokio::test]
+    async fn test_sampled_out_fallback_is_unchecked_not_failed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((_stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let modes = [SpeedCheckMode::Tcp(port)];
+        // The listener takes only 127.0.0.1, which comes after two other
+        // addresses of its /24: it is not probed, and its connection never
+        // comes. Every upstream gives it, so it wins the fallback.
+        let first = speed_test_response(&["127.0.0.2", "127.0.0.3", "127.0.0.1"], RecordType::A);
+        let name = first.query().name().clone();
+        for mode in [ResponseMode::FastestIp, ResponseMode::FirstPing] {
+            let tasks = vec![
+                {
+                    let first = first.clone();
+                    async move { Ok(first) }.boxed()
+                },
+                async { Ok(speed_test_response(&["127.0.0.1"], RecordType::A)) }.boxed(),
+            ];
+            let response = select_ip_response(name.clone(), mode, &modes, tasks)
+                .await
+                .unwrap();
+            assert_eq!(
+                response.ip_addrs(),
+                vec!["127.0.0.1".parse::<IpAddr>().unwrap()]
+            );
+            assert_eq!(response.probe_result(), ProbeResult::Unchecked, "{mode:?}");
+        }
+        sleep(Duration::from_millis(20)).await;
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[test]
