@@ -627,11 +627,14 @@ mod name_server {
                 let opts = &self.options();
                 let mut request_opts = DnsRequestOptions::default();
                 request_opts.recursion_desired = opts.recursion_desired;
-                request_opts.use_edns = opts.edns0 || client_subnet.is_some();
+                request_opts.use_edns = true;
                 request_opts
             };
 
-            let edns = build_edns(request_options, client_subnet, options.is_dnssec);
+            // Every query advertises the payload size, as in C SmartDNS: without
+            // it a server may only send 512 bytes over UDP.
+            let edns = build_edns(client_subnet, options.is_dnssec);
+            let keep_edns = self.options().edns0 || client_subnet.is_some() || options.is_dnssec;
 
             let started = std::time::Instant::now();
             self.statistics
@@ -640,13 +643,19 @@ mod name_server {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let response = {
                 let ns = &self.connection;
-                ns.lookup(&query, request_options, edns.as_ref()).await
+                ns.lookup(&query, request_options, Some(&edns)).await
             };
             self.statistics.completed(&response, started.elapsed());
-            let res = response?;
+            let mut res = response?;
 
             if self.options().check_edns && res.extensions().is_none() {
                 return Err(ProtoError::from("upstream reply has no required EDNS record").into());
+            }
+
+            // An OPT record that only answers the payload size is between this
+            // server and the upstream. Clients did not ask for it.
+            if !keep_edns && res.extensions().is_some() {
+                *res.extensions_mut() = None;
             }
 
             Ok(res)
@@ -657,14 +666,7 @@ mod name_server {
     /// > https://dnsflagday.net/2020/
     const MAX_PAYLOAD_LEN: u16 = 1232;
 
-    fn build_edns(
-        request_options: DnsRequestOptions,
-        client_subnet: Option<ClientSubnet>,
-        is_dnssec: bool,
-    ) -> Option<Edns> {
-        if !request_options.use_edns && client_subnet.is_none() && !is_dnssec {
-            return None;
-        }
+    fn build_edns(client_subnet: Option<ClientSubnet>, is_dnssec: bool) -> Edns {
         let mut edns = Edns::new();
         edns.set_max_payload(MAX_PAYLOAD_LEN)
             .set_version(0)
@@ -672,7 +674,7 @@ mod name_server {
         if let Some(subnet) = client_subnet {
             edns.options_mut().insert(EdnsOption::Subnet(subnet));
         }
-        Some(edns)
+        edns
     }
 }
 
@@ -1037,6 +1039,7 @@ mod tests {
                 let mut bytes = [0; 4096];
                 let (len, peer) = socket.recv_from(&mut bytes).await.unwrap();
                 let request = Message::from_vec(&bytes[..len]).unwrap();
+                assert_eq!(request.extensions().as_ref().unwrap().max_payload(), 1232);
                 let query = request.queries()[0].clone();
                 let mut response = Message::response(request.id(), request.op_code());
                 response.set_recursion_available(true);
@@ -1058,10 +1061,12 @@ mod tests {
             if require_edns && !reply_edns {
                 assert!(result.unwrap_err().to_string().contains("required EDNS"));
             } else {
+                let response = result.unwrap();
                 assert_eq!(
-                    result.unwrap().ip_addrs(),
+                    response.ip_addrs(),
                     vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
                 );
+                assert!(response.extensions().is_none());
             }
             upstream.await.unwrap();
         }

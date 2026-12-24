@@ -208,6 +208,7 @@ mod serial_message {
     use crate::libdns::proto::{
         ProtoError,
         op::{Header, Query, ResponseCode},
+        rr::{Record, RecordType},
         serialize::binary::{BinEncodable, BinEncoder},
     };
     use crate::{config::ServerOpts, libdns::proto::op::Message};
@@ -226,6 +227,8 @@ mod serial_message {
             Option<Arc<[u8]>>,
             SocketAddr,
             Protocol,
+            /// The largest reply the client accepts.
+            u16,
         ),
     }
 
@@ -243,6 +246,7 @@ mod serial_message {
             mut header: Header,
             addr: SocketAddr,
             protocol: Protocol,
+            max_len: u16,
         ) -> Self {
             header.set_truncated(header.truncated() || message.truncated());
             if header.response_code() == ResponseCode::NoError {
@@ -251,7 +255,7 @@ mod serial_message {
                 message.set_response_code(header.response_code());
             }
             let (message, wire) = message.into_reply_parts();
-            Self::Reply(message, header, wire, addr, protocol)
+            Self::Reply(message, header, wire, addr, protocol, max_len)
         }
 
         pub fn is_binray(&self) -> bool {
@@ -262,7 +266,7 @@ mod serial_message {
             match self {
                 SerialMessage::Raw(_, _, p) => *p,
                 SerialMessage::Bytes(_, _, p) => *p,
-                SerialMessage::Reply(_, _, _, _, p) => *p,
+                SerialMessage::Reply(_, _, _, _, p, _) => *p,
             }
         }
 
@@ -270,9 +274,68 @@ mod serial_message {
             match self {
                 SerialMessage::Raw(_, a, _) => *a,
                 SerialMessage::Bytes(_, a, _) => *a,
-                SerialMessage::Reply(_, _, _, a, _) => *a,
+                SerialMessage::Reply(_, _, _, a, _, _) => *a,
             }
         }
+    }
+
+    /// Encodes a reply in at most `max_len` bytes. The additional section goes
+    /// first, then the authority section of an answer. Both are optional there,
+    /// so the reply is still complete. If the rest is too long as well, it keeps
+    /// the records that fit and sets TC, and the client may ask again over TCP.
+    fn fit_reply(mut message: Message, max_len: u16) -> Result<Vec<u8>, ProtoError> {
+        let max = usize::from(max_len);
+        if !message.additionals().is_empty() {
+            message.additionals_mut().clear();
+            let bytes = message.to_vec()?;
+            if bytes.len() <= max {
+                return Ok(bytes);
+            }
+        }
+        // An SOA makes a negative answer cacheable, also after a CNAME.
+        if !message.answers().is_empty()
+            && !message.authorities().is_empty()
+            && !message
+                .authorities()
+                .iter()
+                .any(|record| record.record_type() == RecordType::SOA)
+        {
+            // DNSSEC proofs belong to the answer.
+            if message
+                .authorities()
+                .iter()
+                .any(|record| record.record_type().is_dnssec())
+            {
+                message.set_truncated(true);
+            }
+            message.authorities_mut().clear();
+            let bytes = message.to_vec()?;
+            if bytes.len() <= max {
+                return Ok(bytes);
+            }
+        }
+
+        message.set_truncated(true);
+        // The OPT record must stay, but not its options, which can be long.
+        let mut opt = Vec::new();
+        let edns = message.extensions_mut().take().map(|mut edns| {
+            *edns.options_mut() = Default::default();
+            edns
+        });
+        if let Some(edns) = edns.as_ref() {
+            Record::from(edns).emit(&mut BinEncoder::new(&mut opt))?;
+        }
+        // Find how many records fit beside it.
+        let mut bytes = Vec::with_capacity(max);
+        let mut encoder = BinEncoder::new(&mut bytes);
+        encoder.set_max_size(max_len.saturating_sub(opt.len() as u16));
+        message.emit(&mut encoder)?;
+        let count = |at: usize| usize::from(u16::from_be_bytes([bytes[at], bytes[at + 1]]));
+        let (answers, authorities) = (count(6), count(8));
+        message.answers_mut().truncate(answers);
+        message.authorities_mut().truncate(authorities);
+        *message.extensions_mut() = edns;
+        message.to_vec()
     }
 
     impl From<Query> for SerialMessage {
@@ -299,10 +362,19 @@ mod serial_message {
             Ok(match value {
                 SerialMessage::Bytes(bytes, addr, _) => Self::new(bytes, addr),
                 SerialMessage::Raw(message, addr, _) => Self::new(message.to_vec()?, addr),
-                SerialMessage::Reply(message, mut header, wire, addr, _) => {
+                SerialMessage::Reply(message, mut header, wire, addr, _, max_len) => {
+                    let fits = |len: usize| len <= usize::from(max_len);
                     let mut bytes = match wire {
-                        Some(wire) => wire.to_vec(),
-                        None => message.to_vec()?,
+                        Some(wire) if fits(wire.len()) => wire.to_vec(),
+                        Some(_) => fit_reply(Arc::unwrap_or_clone(message), max_len)?,
+                        None => {
+                            let bytes = message.to_vec()?;
+                            if fits(bytes.len()) {
+                                bytes
+                            } else {
+                                fit_reply(Arc::unwrap_or_clone(message), max_len)?
+                            }
+                        }
                     };
                     // Encoding computes section counts from the records. Keep
                     // those counts when replacing the request-dependent flags.
@@ -345,7 +417,7 @@ mod serial_message {
             match value {
                 SerialMessage::Raw(message, _, _) => Ok(*message),
                 SerialMessage::Bytes(bytes, _, _) => Message::from_vec(&bytes),
-                SerialMessage::Reply(message, header, _, _, _) => {
+                SerialMessage::Reply(message, header, ..) => {
                     let mut message = Arc::unwrap_or_clone(message);
                     message.set_header(header);
                     Ok(message)
@@ -508,7 +580,7 @@ mod request {
 
         fn try_from(value: SerialMessage) -> Result<Self, Self::Error> {
             match value {
-                SerialMessage::Reply(message, header, _, src_addr, protocol) => {
+                SerialMessage::Reply(message, header, _, src_addr, protocol, _) => {
                     let mut message = Arc::unwrap_or_clone(message);
                     message.set_header(header);
                     Ok(DnsRequest::new(message, src_addr, protocol))
@@ -1120,6 +1192,7 @@ mod tests {
                 header,
                 "127.0.0.1:5300".parse().unwrap(),
                 Protocol::Udp,
+                1232,
             );
             let bytes = Vec::<u8>::try_from(packet).unwrap();
             let decoded = Message::from_vec(&bytes).unwrap();
@@ -1139,5 +1212,132 @@ mod tests {
             assert_eq!(shared.id(), 7);
             assert_eq!(shared.response_code(), ResponseCode::NoError);
         }
+    }
+
+    #[test]
+    fn oversized_replies_drop_optional_sections_before_answers() {
+        use op::{Edns, Header, Message, MessageType, OpCode, Query};
+        let name: Name = "large.example.".parse().unwrap();
+        let build = |answers: u8, authorities: u8, additionals: u8, edns: bool| {
+            let mut message = Message::response(7, OpCode::Query);
+            message.add_query(Query::query(name.clone(), RecordType::A));
+            let record = |owner: Name, i: u8| {
+                Record::from_rdata(owner, 30, IpAddr::from([192, 0, 2, i]).into())
+            };
+            for i in 0..answers {
+                message.add_answer(record(name.clone(), i));
+            }
+            for i in 0..authorities {
+                message.add_authority(record(format!("authority-{i}.test.").parse().unwrap(), i));
+            }
+            for i in 0..additionals {
+                message.add_additional(record(format!("more-{i}.test.").parse().unwrap(), i));
+            }
+            if edns {
+                let mut edns = Edns::new();
+                edns.set_max_payload(1232);
+                *message.extensions_mut() = Some(edns);
+            }
+            let mut response = DnsResponse::from(message);
+            response.prepare_wire();
+            response
+        };
+        let send = |response: &DnsResponse, max_len: u16| {
+            let packet = SerialMessage::reply(
+                response.clone(),
+                Header::new(4321, MessageType::Response, OpCode::Query),
+                "127.0.0.1:5300".parse().unwrap(),
+                Protocol::Udp,
+                max_len,
+            );
+            let bytes = Vec::<u8>::try_from(packet).unwrap();
+            assert!(bytes.len() <= usize::from(max_len));
+            let reply = Message::from_vec(&bytes).unwrap();
+            assert_eq!(reply.id(), 4321);
+            assert_eq!(reply.extensions(), response.extensions());
+            (
+                reply.answers().len(),
+                reply.authorities().len(),
+                reply.additionals().len(),
+                reply.truncated(),
+            )
+        };
+        for edns in [false, true] {
+            assert_eq!(send(&build(2, 10, 20, edns), 4096), (2, 10, 20, false));
+            assert_eq!(send(&build(2, 10, 20, edns), 512), (2, 10, 0, false));
+            assert_eq!(send(&build(2, 30, 5, edns), 512), (2, 0, 0, false));
+            let (answers, _, _, truncated) = send(&build(60, 3, 3, edns), 512);
+            assert!((25..60).contains(&answers) && truncated);
+            // Without an answer the authority section is the reply.
+            let (_, authorities, _, truncated) = send(&build(0, 60, 0, edns), 512);
+            assert!((10..60).contains(&authorities) && truncated);
+        }
+        // The shared cached reply stays whole.
+        let cached = build(60, 3, 3, true);
+        send(&cached, 512);
+        assert_eq!(send(&cached, 4096), (60, 3, 3, false));
+    }
+
+    #[test]
+    fn oversized_replies_keep_the_soa_and_drop_long_edns_options() {
+        use op::{Edns, Header, Message, MessageType, OpCode, Query};
+        use rr::rdata::{CNAME, opt::EdnsOption};
+        let encode = |message: Message| {
+            let packet = SerialMessage::reply(
+                DnsResponse::from(message),
+                Header::new(1, MessageType::Response, OpCode::Query),
+                "127.0.0.1:5300".parse().unwrap(),
+                Protocol::Udp,
+                512,
+            );
+            let bytes = Vec::<u8>::try_from(packet).unwrap();
+            assert!(bytes.len() <= 512);
+            Message::from_vec(&bytes).unwrap()
+        };
+        let long = |i: usize| -> Name {
+            let label = "x".repeat(60);
+            format!("a{i}.{label}.{label}.{label}.").parse().unwrap()
+        };
+        let question = || {
+            let mut message = Message::response(1, OpCode::Query);
+            message.add_query(Query::query(long(0), RecordType::A));
+            message
+        };
+
+        let mut negative = question();
+        negative.add_answer(Record::from_rdata(
+            long(0),
+            30,
+            RData::CNAME(CNAME("alias.example.".parse().unwrap())),
+        ));
+        let soa = SOA::new(
+            format!("ns.{0}.{0}.{0}.", "y".repeat(60)).parse().unwrap(),
+            format!("mail.{0}.{0}.{0}.", "z".repeat(60))
+                .parse()
+                .unwrap(),
+            1,
+            60,
+            60,
+            3600,
+            30,
+        );
+        negative.add_authority(Record::from_rdata(
+            "example.".parse().unwrap(),
+            60,
+            RData::SOA(soa),
+        ));
+        assert!(negative.to_vec().unwrap().len() > 512);
+        // The SOA is not dropped silently.
+        assert!(encode(negative).truncated());
+
+        let mut options = question();
+        let mut edns = Edns::new();
+        edns.set_max_payload(1232).set_dnssec_ok(true);
+        edns.options_mut()
+            .insert(EdnsOption::Unknown(15, vec![0; 600]));
+        *options.extensions_mut() = Some(edns);
+        let reply = encode(options);
+        assert!(reply.extensions().as_ref().unwrap().flags().dnssec_ok);
+        assert_eq!(reply.queries().len(), 1);
     }
 }

@@ -5,7 +5,7 @@ use crate::{
         proto::{
             ProtoError, ProtoErrorKind,
             op::{
-                Edns, Header, MessageSignature, MessageType, OpCode, Query,
+                Edns, Header, MessageSignature, MessageType, OpCode, Query, ResponseCode,
                 message::emit_message_parts,
             },
             rr::Record,
@@ -23,6 +23,11 @@ use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::Instant,
 };
 
 /// Reuses an idle UDP socket for one exchange at a time. Each in-flight query
@@ -43,6 +48,7 @@ struct ExchangeSocket {
 
 impl UdpClient {
     const MAX_IDLE_SOCKETS: usize = 64;
+    const TCP_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
 
     pub fn new(
         server: SocketAddr,
@@ -63,9 +69,86 @@ impl UdpClient {
         options: DnsRequestOptions,
         edns: Option<&Edns>,
     ) -> Result<DnsResponse, ProtoError> {
-        tokio::time::timeout(self.options.timeout, self.exchange(query, options, edns))
+        let deadline = Instant::now() + self.options.timeout;
+        let response = tokio::time::timeout_at(deadline, self.exchange(query, options, edns))
             .await
-            .map_err(|_| ProtoError::from(ProtoErrorKind::Timeout))?
+            .map_err(|_| ProtoError::from(ProtoErrorKind::Timeout))??;
+        if !response.truncated() {
+            return Ok(response);
+        }
+        // The rest is only available over TCP. Servers without TCP are common,
+        // so what arrived over UDP stands if that fails.
+        let deadline = deadline.min(Instant::now() + Self::TCP_RETRY_TIMEOUT);
+        match tokio::time::timeout_at(deadline, self.exchange_tcp(query, options, edns)).await {
+            Ok(Ok(complete)) => Ok(complete),
+            // A complete answer too: the name or type does not exist.
+            Ok(Err(error))
+                if matches!(error.kind(), ProtoErrorKind::NoRecordsFound(negative)
+                if matches!(
+                    negative.response_code,
+                    ResponseCode::NXDomain | ResponseCode::NoError
+                )) =>
+            {
+                Err(error)
+            }
+            _ => Ok(response),
+        }
+    }
+
+    async fn exchange_tcp(
+        &self,
+        query: &Query,
+        options: DnsRequestOptions,
+        edns: Option<&Edns>,
+    ) -> Result<DnsResponse, ProtoError> {
+        let mut query = Cow::Borrowed(query);
+        if !query.name().is_fqdn() {
+            query.to_mut().name.set_fqdn(true);
+        }
+        let mut message = Vec::with_capacity(512);
+        let id = Self::encode_query(&query, options, edns, &mut message)?;
+        let mut stream = self
+            .provider
+            .connect_tcp(self.server, None, Some(Self::TCP_RETRY_TIMEOUT))
+            .await?
+            .0;
+        let mut request = (message.len() as u16).to_be_bytes().to_vec();
+        request.append(&mut message);
+        stream.write_all(&request).await?;
+        let len = stream.read_u16().await?;
+        let mut reply = vec![0; usize::from(len)];
+        stream.read_exact(&mut reply).await?;
+        if reply.get(..2) != Some(&id.to_be_bytes()[..]) {
+            return Err(ProtoError::from("TCP reply has another message id"));
+        }
+        Self::decode_response(&reply, &query, None)?
+            .ok_or_else(|| ProtoError::from("invalid TCP reply"))
+    }
+
+    /// Encodes a query with a new random id into `buffer` and returns the id.
+    fn encode_query(
+        query: &Query,
+        options: DnsRequestOptions,
+        edns: Option<&Edns>,
+        buffer: &mut Vec<u8>,
+    ) -> Result<u16, ProtoError> {
+        let id = rand::random();
+        let mut header = Header::new(id, MessageType::Query, OpCode::Query);
+        header.set_recursion_desired(options.recursion_desired);
+        buffer.clear();
+        // A named lookup has one question and an optional OPT record. Encode
+        // those parts directly instead of allocating an intermediate Message.
+        emit_message_parts(
+            &header,
+            &mut std::iter::once(query),
+            &mut std::iter::empty::<&Record>(),
+            &mut std::iter::empty::<&Record>(),
+            &mut std::iter::empty::<&Record>(),
+            edns,
+            &MessageSignature::Unsigned,
+            &mut BinEncoder::new(buffer),
+        )?;
+        Ok(id)
     }
 
     async fn exchange(
@@ -94,24 +177,7 @@ impl UdpClient {
         } else {
             None
         };
-        let id = rand::random();
-        let mut header = Header::new(id, MessageType::Query, OpCode::Query);
-        header.set_recursion_desired(options.recursion_desired);
-        let receive_size =
-            MAX_RECEIVE_BUFFER_SIZE.min(edns.map_or(512, Edns::max_payload) as usize);
-        socket.send.clear();
-        // A named lookup has one question and an optional OPT record. Encode
-        // those parts directly instead of allocating an intermediate Message.
-        emit_message_parts(
-            &header,
-            &mut std::iter::once(query.as_ref()),
-            &mut std::iter::empty::<&Record>(),
-            &mut std::iter::empty::<&Record>(),
-            &mut std::iter::empty::<&Record>(),
-            edns,
-            &MessageSignature::Unsigned,
-            &mut BinEncoder::new(&mut socket.send),
-        )?;
+        let id = Self::encode_query(&query, options, edns, &mut socket.send)?;
         let sent = match &socket.socket {
             UdpSocket::Tokio(udp) => udp.send(&socket.send).await?,
             UdpSocket::Proxy(_) => {
@@ -121,10 +187,12 @@ impl UdpClient {
         if sent != socket.send.len() {
             return Err(ProtoError::from("incomplete UDP query send"));
         }
+        // Some servers answer past the advertised size. A shorter buffer would cut
+        // that reply, and the query would wait for its timeout.
         loop {
             let (len, peer) = match &socket.socket {
                 UdpSocket::Tokio(udp) => {
-                    let len = udp.recv(&mut socket.receive[..receive_size]).await?;
+                    let len = udp.recv(&mut socket.receive[..]).await?;
                     crate::infra::packet_debug::check_received(
                         self.server,
                         "udp",
@@ -133,8 +201,7 @@ impl UdpClient {
                     (len, self.server)
                 }
                 UdpSocket::Proxy(_) => {
-                    DnsUdpSocket::recv_from(&socket.socket, &mut socket.receive[..receive_size])
-                        .await?
+                    DnsUdpSocket::recv_from(&socket.socket, &mut socket.receive[..]).await?
                 }
             };
             if peer.ip() != self.server.ip()
@@ -248,11 +315,10 @@ impl UdpClient {
 mod tests {
     use super::*;
     use crate::libdns::proto::{
-        op::{Edns, Message, Query, ResponseCode},
+        op::{Edns, Message, Query},
         rr::{Record, RecordType},
         xfer::DnsRequestOptions,
     };
-    use std::time::Duration;
     use tokio::{net, task::JoinSet};
 
     fn client(server: SocketAddr, timeout: Duration) -> UdpClient {
@@ -480,5 +546,113 @@ mod tests {
             assert_eq!(negative.query.name().to_ascii(), name);
         }
         worker.await.unwrap();
+    }
+
+    /// A server may answer past the 512 bytes a query without EDNS allows.
+    #[tokio::test]
+    async fn accepts_a_reply_over_512_bytes_to_a_query_without_edns() {
+        let server = net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = client(server.local_addr().unwrap(), Duration::from_secs(1));
+        let worker = tokio::spawn(async move {
+            let mut buf = [0; 4096];
+            let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+            let query = Message::from_vec(&buf[..len]).unwrap();
+            assert!(query.extensions().is_none());
+            let mut reply = response(&query, 1);
+            for i in 0..40 {
+                reply.add_authority(Record::from_rdata(
+                    crate::dns::Name::from_ascii(format!("authority-{i}.example.")).unwrap(),
+                    30,
+                    Ipv4Addr::new(192, 0, 2, i).into(),
+                ));
+            }
+            let bytes = reply.to_vec().unwrap();
+            assert!(bytes.len() > 512);
+            server.send_to(&bytes, peer).await.unwrap();
+        });
+        let reply = client
+            .lookup(
+                &request("large.example."),
+                DnsRequestOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.answers().len(), 1);
+        assert_eq!(reply.authorities().len(), 40);
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn truncated_replies_are_completed_over_tcp_when_it_works() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Tcp {
+            Answer,
+            NxDomain,
+            Refused,
+            Closed,
+        }
+        for tcp in [Tcp::Answer, Tcp::NxDomain, Tcp::Refused, Tcp::Closed] {
+            let server = net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr().unwrap();
+            let listener = match tcp {
+                Tcp::Closed => None,
+                _ => Some(net::TcpListener::bind(address).await.unwrap()),
+            };
+            let worker = tokio::spawn(async move {
+                let mut buf = [0; 4096];
+                let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+                let query = Message::from_vec(&buf[..len]).unwrap();
+                let mut partial = response(&query, 1);
+                partial.set_truncated(true);
+                server
+                    .send_to(&partial.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+                if let Some(listener) = listener {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let len = stream.read_u16().await.unwrap();
+                    let mut bytes = vec![0; usize::from(len)];
+                    stream.read_exact(&mut bytes).await.unwrap();
+                    let query = Message::from_vec(&bytes).unwrap();
+                    let mut complete = query.to_response();
+                    match tcp {
+                        Tcp::NxDomain => {
+                            complete.set_response_code(ResponseCode::NXDomain);
+                        }
+                        Tcp::Refused => {
+                            complete.set_response_code(ResponseCode::Refused);
+                        }
+                        _ => {
+                            complete.add_answers(response(&query, 1).take_answers());
+                            complete.add_answers(response(&query, 2).take_answers());
+                        }
+                    }
+                    let bytes = complete.to_vec().unwrap();
+                    stream.write_u16(bytes.len() as u16).await.unwrap();
+                    stream.write_all(&bytes).await.unwrap();
+                }
+            });
+            let reply = client(address, Duration::from_secs(5))
+                .lookup(
+                    &request("truncated.example"),
+                    DnsRequestOptions::default(),
+                    None,
+                )
+                .await;
+            if tcp == Tcp::NxDomain {
+                let error = reply.unwrap_err();
+                assert!(
+                    matches!(error.kind(), ProtoErrorKind::NoRecordsFound(negative)
+                    if negative.response_code == ResponseCode::NXDomain)
+                );
+            } else {
+                let reply = reply.unwrap();
+                let complete = tcp == Tcp::Answer;
+                assert_eq!(reply.answers().len(), if complete { 2 } else { 1 });
+                assert_eq!(reply.truncated(), !complete);
+            }
+            worker.await.unwrap();
+        }
     }
 }

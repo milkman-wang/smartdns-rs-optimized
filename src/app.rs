@@ -389,6 +389,7 @@ async fn process(
     message: SerialMessage,
     server_opts: &ServerOpts,
 ) -> SerialMessage {
+    use crate::libdns::Protocol;
     use crate::libdns::proto::ProtoError;
     use crate::libdns::proto::op::{Header, Message, MessageType, OpCode, ResponseCode};
 
@@ -474,7 +475,12 @@ async fn process(
                                 }
                             };
 
-                            SerialMessage::reply(response, response_header, addr, protocol)
+                            // Only UDP limits a reply to the size the client accepts.
+                            let max_len = match protocol {
+                                Protocol::Udp => request.max_payload(),
+                                _ => u16::MAX,
+                            };
+                            SerialMessage::reply(response, response_header, addr, protocol, max_len)
                         }
                         OpCode::Status | OpCode::Notify | OpCode::Update | OpCode::Unknown(_) => {
                             let mut response = request.to_response();
@@ -703,6 +709,52 @@ mod tests {
         let _ = task.await;
         assert_eq!(dispatcher.active_queries.load(Ordering::Relaxed), 0);
         assert_eq!(dispatcher.background_concurrency.available_permits(), 16);
+    }
+
+    #[tokio::test]
+    async fn udp_replies_fit_the_size_each_client_accepts() {
+        use crate::libdns::{Protocol, proto::op::Edns};
+        let query = Query::query("sizes.example.".parse().unwrap(), RecordType::A);
+        let records = (0..60).map(|i| {
+            Record::from_rdata(
+                query.name().clone(),
+                30,
+                std::net::Ipv4Addr::new(192, 0, 2, i).into(),
+            )
+        });
+        let response = DnsResponse::new_with_max_ttl(query.clone(), records);
+        let dispatcher = Arc::new(QueryDispatcher::new(Arc::new(
+            DnsMockMiddleware::builder()
+                .with_result(query.clone(), Ok(response))
+                .build(RuntimeConfig::default()),
+        )));
+        let handle = DnsHandle::new(Arc::downgrade(&dispatcher));
+        for (protocol, payload, complete) in [
+            (Protocol::Udp, None, false),
+            (Protocol::Udp, Some(512), false),
+            (Protocol::Udp, Some(1232), true),
+            (Protocol::Tcp, None, true),
+        ] {
+            let mut request = Message::query();
+            request.add_query(query.clone());
+            if let Some(payload) = payload {
+                let mut edns = Edns::new();
+                edns.set_max_payload(payload);
+                *request.extensions_mut() = Some(edns);
+            }
+            let reply = handle
+                .send(SerialMessage::raw(
+                    request,
+                    "127.0.0.1:5300".parse().unwrap(),
+                    protocol,
+                ))
+                .await;
+            let bytes = Vec::<u8>::try_from(reply).unwrap();
+            let reply = Message::from_vec(&bytes).unwrap();
+            assert_eq!(reply.answers().len() == 60, complete);
+            assert_eq!(reply.truncated(), !complete);
+            assert_eq!(bytes.len() > 512, complete);
+        }
     }
 
     #[tokio::test]

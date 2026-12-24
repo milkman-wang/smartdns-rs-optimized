@@ -366,6 +366,7 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for DnsCacheMiddl
         };
 
         match res {
+            Ok(lookup) if lookup.truncated() => Ok(lookup),
             Ok(lookup) => {
                 if let Some(ttl) = negative_response_ttl(&lookup) {
                     // As in C SmartDNS, the rr-ttl limits bound negative
@@ -690,6 +691,11 @@ impl DnsCache {
         name_server_group: &str,
         only_replacing: Option<Instant>,
     ) -> bool {
+        // A client that asks again over TCP must not get the same part of the
+        // answer from the cache.
+        if response.truncated() {
+            return false;
+        }
         let valid_until = now + Duration::from_secs(ttl as u64);
         let mut lookup = response.with_valid_until(valid_until);
         if lookup.name_server_group() != Some(name_server_group) {
@@ -1977,6 +1983,46 @@ mod tests {
         assert!(cache.begin_expired_refresh(&query).is_some());
         cache.end_expired_refresh(&query, started_from);
         assert!(cache.begin_expired_refresh(&query).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_truncated_replies_are_not_cached() {
+        let query = Query::query("truncated.example.".parse().unwrap(), RecordType::A);
+        let address = Record::from_rdata(
+            query.name().clone(),
+            60,
+            RData::A("192.0.2.1".parse().unwrap()),
+        );
+        let complete = DnsResponse::new_with_max_ttl(query.clone(), [address]);
+        let mut truncated = complete.clone();
+        truncated.set_truncated(true);
+        let mut negative = DnsResponse::new_with_max_ttl(query.clone(), []);
+        negative.add_authority(Record::from_rdata(
+            "example.".parse().unwrap(),
+            60,
+            RData::SOA(crate::libdns::proto::rr::rdata::SOA::new(
+                "ns.example.".parse().unwrap(),
+                "mail.example.".parse().unwrap(),
+                1,
+                60,
+                60,
+                3600,
+                30,
+            )),
+        ));
+        assert!(negative_response_ttl(&negative).is_some());
+        negative.set_truncated(true);
+
+        let cache = DnsCache::new(10, true, 0, 5);
+        let now = Instant::now();
+        for reply in [&truncated, &negative] {
+            cache.insert_response(reply.clone(), now, 60, "default");
+            assert!(cache.get(&query, now).is_none());
+        }
+        // A late selection does not replace the complete answer either.
+        cache.insert_response(complete, now, 60, "default");
+        cache.insert_response(truncated, now, 60, "default");
+        assert!(!cache.get(&query, now).unwrap().0.truncated());
     }
 
     #[test]
