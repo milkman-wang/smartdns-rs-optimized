@@ -59,12 +59,6 @@ jobs:
           # - target: i686-pc-windows-gnu  # error: linker `i686-w64-mingw32-gcc` not found
           #   os: windows-latest
           #   archive: zip
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive: zip
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            archive: zip
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz tar.xz tar.zst

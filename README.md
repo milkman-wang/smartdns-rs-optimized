@@ -52,7 +52,7 @@
 ## 开始使用
 
 - **OpenWrt / QWRT**：按[安装教程](contrib/openwrt/README.md)安装核心、LuCI 和中文翻译，在页面中设置上游并启用服务。
-- **Windows / Linux / macOS**：下载对应平台的二进制，或按[使用与配置说明](docs/USAGE.md)从源码编译。
+- **Windows / Linux**：下载对应平台的二进制，或按[使用与配置说明](docs/USAGE.md)从源码编译；**macOS** 请从源码编译。
 - 程序名为 `smartdns`，OpenWrt 服务和配置名称沿用 `smartdns`。
 
 ## 更多说明

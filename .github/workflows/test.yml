@@ -20,8 +20,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
           - target: x86_64-pc-windows-msvc
             os: windows-latest
           - target: x86_64-unknown-linux-musl
@@ -54,8 +52,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
           - target: x86_64-pc-windows-msvc
             os: windows-latest
           - target: x86_64-unknown-linux-musl
@@ -105,12 +101,6 @@ jobs:
           # - target: i686-pc-windows-gnu  # error: linker `i686-w64-mingw32-gcc` not found
           #   os: windows-latest
           #   archive: zip
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-            archive: zip
-          - target: aarch64-apple-darwin
-            os: macos-15-intel
-            archive: zip
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz tar.xz tar.zst

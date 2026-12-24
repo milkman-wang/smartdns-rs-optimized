@@ -52,7 +52,7 @@ Choose a published package from [Releases](https://github.com/milkman-wang/smart
 ## Getting started
 
 - **OpenWrt / QWRT:** follow the [installation guide](contrib/openwrt/README.md), configure upstreams in LuCI and enable the service.
-- **Windows / Linux / macOS:** download a matching binary or follow the [source build and configuration guide](docs/USAGE_EN.md).
+- **Windows / Linux:** download a matching binary or follow the [source build and configuration guide](docs/USAGE_EN.md). On **macOS**, build from source.
 - The executable and OpenWrt service remain named `smartdns`.
 
 ## Documentation
