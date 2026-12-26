@@ -391,7 +391,7 @@ async fn process(
 ) -> SerialMessage {
     use crate::libdns::Protocol;
     use crate::libdns::proto::ProtoError;
-    use crate::libdns::proto::op::{Header, Message, MessageType, OpCode, ResponseCode};
+    use crate::libdns::proto::op::{Edns, Header, Message, MessageType, OpCode, ResponseCode};
 
     let addr = message.addr();
     let protocol = message.protocol();
@@ -409,7 +409,7 @@ async fn process(
                             response_header.set_recursion_available(true);
                             response_header.set_authoritative(false);
 
-                            let response = {
+                            let mut response = {
                                 let start = Instant::now();
                                 let res = handler.search(&request, server_opts).await;
 
@@ -474,6 +474,23 @@ async fn process(
                                     }
                                 }
                             };
+
+                            // A reply carries an OPT record exactly when the query did
+                            // (RFC 6891, 6.1.1). systemd-resolved stops using EDNS with a
+                            // server that leaves it out.
+                            match request.extensions() {
+                                Some(asked) if response.extensions().is_none() => {
+                                    let mut edns = Edns::new();
+                                    edns.set_max_payload(1232)
+                                        .set_version(0)
+                                        .set_dnssec_ok(asked.flags().dnssec_ok);
+                                    *response.extensions_mut() = Some(edns);
+                                }
+                                None if response.extensions().is_some() => {
+                                    *response.extensions_mut() = None;
+                                }
+                                _ => {}
+                            }
 
                             // Only UDP limits a reply to the size the client accepts.
                             let max_len = match protocol {
@@ -712,6 +729,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replies_carry_an_opt_record_exactly_when_the_query_did() {
+        use crate::libdns::{Protocol, proto::op::Edns};
+        let name = |s: &str| Query::query(s.parse().unwrap(), RecordType::A);
+        let (plain, with_opt, failed) = (
+            name("plain.example."),
+            name("opt.example."),
+            name("failed.example."),
+        );
+        let answer = |query: &Query| {
+            let record = Record::from_rdata(
+                query.name().clone(),
+                30,
+                std::net::Ipv4Addr::new(192, 0, 2, 1).into(),
+            );
+            DnsResponse::new_with_max_ttl(query.clone(), [record])
+        };
+        let mut from_upstream = answer(&with_opt);
+        *from_upstream.extensions_mut() = Some(Edns::new());
+        let dispatcher = Arc::new(QueryDispatcher::new(Arc::new(
+            DnsMockMiddleware::builder()
+                .with_result(plain.clone(), Ok(answer(&plain)))
+                .with_result(with_opt.clone(), Ok(from_upstream))
+                .with_result(
+                    failed.clone(),
+                    Err(crate::libdns::proto::ProtoError::from("upstream failed").into()),
+                )
+                .build(RuntimeConfig::default()),
+        )));
+        let handle = DnsHandle::new(Arc::downgrade(&dispatcher));
+        for query in [plain, with_opt, failed] {
+            for asked in [None, Some(false), Some(true)] {
+                let mut request = Message::query();
+                request.add_query(query.clone());
+                if let Some(dnssec_ok) = asked {
+                    let mut edns = Edns::new();
+                    edns.set_max_payload(1232).set_dnssec_ok(dnssec_ok);
+                    *request.extensions_mut() = Some(edns);
+                }
+                let reply = handle
+                    .send(SerialMessage::raw(
+                        request,
+                        "127.0.0.1:5300".parse().unwrap(),
+                        Protocol::Udp,
+                    ))
+                    .await;
+                let bytes = Vec::<u8>::try_from(reply).unwrap();
+                let reply = Message::from_vec(&bytes).unwrap();
+                assert_eq!(
+                    reply.extensions().is_some(),
+                    asked.is_some(),
+                    "{query} {asked:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn udp_replies_fit_the_size_each_client_accepts() {
         use crate::libdns::{Protocol, proto::op::Edns};
         let query = Query::query("sizes.example.".parse().unwrap(), RecordType::A);
@@ -751,6 +825,7 @@ mod tests {
                 .await;
             let bytes = Vec::<u8>::try_from(reply).unwrap();
             let reply = Message::from_vec(&bytes).unwrap();
+            assert_eq!(reply.extensions().is_some(), payload.is_some());
             assert_eq!(reply.answers().len() == 60, complete);
             assert_eq!(reply.truncated(), !complete);
             assert_eq!(bytes.len() > 512, complete);
