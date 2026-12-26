@@ -53,16 +53,26 @@ impl Connection {
                     .set_recursion_desired(options.recursion_desired);
                 *message.extensions_mut() = edns.cloned();
                 let request = proto::xfer::DnsRequest::new(message, options);
-                match client.send(request.clone()).first_answer().await {
-                    // The cached connection was already closed by the peer (e.g. a TCP
-                    // upstream that drops idle connections). `NameServer` has marked it
-                    // failed, so sending again establishes a fresh connection.
-                    Err(err) if is_closed_connection_error(&err) => {
-                        log::debug!("upstream connection closed ({err}), retrying on a new one");
-                        client.send(request).first_answer().await
+                let client = client.clone();
+                // A faster upstream cancels this lookup. In its own task the handshake
+                // still completes and the connection is kept; otherwise a slower upstream
+                // starts a new connection for every query and never gets one.
+                tokio::spawn(async move {
+                    match client.send(request.clone()).first_answer().await {
+                        // The cached connection was already closed by the peer (e.g. a TCP
+                        // upstream that drops idle connections). `NameServer` has marked it
+                        // failed, so sending again establishes a fresh connection.
+                        Err(err) if is_closed_connection_error(&err) => {
+                            log::debug!(
+                                "upstream connection closed ({err}), retrying on a new one"
+                            );
+                            client.send(request).first_answer().await
+                        }
+                        res => res,
                     }
-                    res => res,
-                }
+                })
+                .await
+                .map_err(|err| ProtoError::from(format!("upstream lookup task failed: {err}")))?
                 .map(Into::into)
             }
         }

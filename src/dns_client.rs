@@ -1072,6 +1072,45 @@ mod tests {
         }
     }
 
+    /// A lookup that loses to a faster upstream is dropped, but the connection it was
+    /// setting up must not be: the next lookup has to use it instead of starting another.
+    #[tokio::test]
+    async fn test_dropped_lookup_keeps_the_connection_being_set_up() {
+        use crate::config::NameServerInfo;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        // Accepts connections but never finishes the TLS handshake.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("tls://{}", listener.local_addr().unwrap());
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let upstream = tokio::spawn({
+            let accepted = accepted.clone();
+            async move {
+                let mut streams = Vec::new();
+                loop {
+                    streams.push(listener.accept().await.unwrap());
+                    accepted.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        let server = NameServer::new(
+            NameServerInfo::from(url.parse::<DnsUrl>().unwrap()),
+            None,
+            Some(TlsClientConfigBundle::new(None, None)),
+            None,
+            None,
+        )
+        .unwrap();
+
+        for i in 0..5 {
+            let lookup = server.lookup(format!("q{i}.example."), RecordType::A);
+            assert!(lookup.timeout(Duration::from_millis(50)).await.is_err());
+        }
+        assert_eq!(accepted.load(Ordering::Relaxed), 1);
+        upstream.abort();
+    }
+
     /// A TCP upstream that closes connections must not fail the query that would reuse the
     /// closed connection: it is retried once on a new connection.
     #[tokio::test]
