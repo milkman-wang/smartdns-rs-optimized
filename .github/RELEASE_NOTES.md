@@ -4,6 +4,8 @@
 
 ### 本次更新
 
+- 客户端查询带 EDNS 时，回答现在也带 EDNS（RFC 6891），没带就不带。之前只有要求 DNSSEC 时才带，systemd-resolved（Debian、Ubuntu 默认的解析器）会因此降级，并很快换用别的 DNS 服务器。
+- 多个上游同时查询时，慢一些的 DoT、DoH、DoH3 上游不再每次查询都重新建立连接：查询被更快的上游抢先回答后，正在建立的连接会继续建完并留着用。之前一千次查询可能开出几百条连接。
 - 新增域名规则选项 `-recheck-nameserver` 与 `-recheck-ip-set`（仅 SmartDNS-rs 支持）：不在名单里的域名先交给远程 DNS，国外域名不会发给国内 DNS；回答里有地址落在指定 ip-set（例如 chnroute）时，再向国内分组查一次，名单之外的国内网站也能拿到最近的节点。第二次的回答按全局的 `speed-check-mode` 与 `response-mode` 测速选址。Passwall 默认 DNS 选远程时，在 custom.conf 加一行 `domain-rules /./ -recheck-nameserver China -recheck-ip-set chnroute` 即可，同一行可加 `-subnet` 让远程 DNS 按你所在地区回答。详见使用说明。
 - 域名规则与 C 版一样逐项继承上级规则：自己没写的选项（分组、测速、双栈、`-address` 等）沿用最近一条写了它的上级规则，`/./` 也算上级；`rr-ttl` 三项只整体继承。之前根规则从未成为上级，名单规则也不继承任何选项。
 - 规则查找不再为每次查询构造域名，加载 Passwall 名单时未缓存查询快约 5%、缓存命中快约 9%。
@@ -23,6 +25,8 @@
 
 ### Changes in this update
 
+- Replies now carry an EDNS record exactly when the query did (RFC 6891). Previously only DNSSEC queries got one, which made systemd-resolved, the default resolver on Debian and Ubuntu, drop to plain UDP and soon move on to another DNS server.
+- With several upstreams, a slower DoT, DoH or DoH3 upstream no longer starts a new connection for every query: when a faster one answers first, the connection being set up is completed and kept. Previously a thousand queries could open hundreds of connections.
 - New domain rule options `-recheck-nameserver` and `-recheck-ip-set` (SmartDNS-rs only). Names outside your lists go to a remote resolver, so foreign names never reach the local one; when an answer has an address in the given ip-set (chnroute, for example), the local group is asked once more, so local sites missing from the lists still get their nearest servers. The second answer is speed-checked by the global `speed-check-mode` and `response-mode`. With Passwall's default DNS set to remote, add `domain-rules /./ -recheck-nameserver China -recheck-ip-set chnroute` to custom.conf; a `-subnet` on the same line makes the remote resolver answer for your region. See the usage guide.
 - Domain rules inherit from parent rules option by option, as in C SmartDNS: an option a rule does not set (group, speed check, dual-stack, `-address` and so on) comes from the nearest parent rule that sets it, `/./` included; the three `rr-ttl` options are inherited only together. Previously the root rule was never a parent, and list rules inherited nothing.
 - Rule lookups no longer build names for each query: with Passwall's lists, uncached queries are about 5% faster and cache hits about 9% faster.
