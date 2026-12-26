@@ -64,29 +64,50 @@ impl DnsCacheMiddleware {
             },
             interval => interval,
         };
+        // After C SmartDNS, an expired entry is prefetched only while a client
+        // has used it within serve-expired-ttl: 7 days when unset (C's default
+        // with prefetch on), a year when set to 0; otherwise it is dropped.
+        // C counts from the last insertion a client caused, this from the
+        // last client lookup.
+        cache.idle_lifetime = Some(Duration::from_secs(match cfg.cache.serve_expired_ttl {
+            None => DEFAULT_PREFETCH_IDLE_LIFETIME,
+            Some(0) => UNLIMITED_PREFETCH_IDLE_LIFETIME,
+            Some(ttl) => ttl,
+        }));
+        cache.prefetch_spread = Duration::from_secs(cache.prefetch_time / 4);
+        let prefetch_notify = Arc::new(DomainPrefetchingNotify::new());
 
         if cfg.cache_persist() {
             let cache_file = cfg.cache_file();
             let memory_usage = cache.memory_usage.clone();
+            let loaded_notify = cfg.prefetch_domain().then(|| prefetch_notify.clone());
             let memory_limit = cache.memory_limit;
             let cache = cache.cache();
             let cache_checkpoint_time = cfg.cache_checkpoint_time();
             tokio::spawn(async move {
                 if cache_file.exists() {
-                    let mut entries = cache.lock().unwrap();
-                    entries.load(cache_file.as_path());
-                    let mut usage = entries
-                        .iter()
-                        .map(|(_, entry)| entry.memory_usage())
-                        .sum::<usize>();
-                    while memory_limit > 0 && usage > memory_limit {
-                        if let Some((_, entry)) = entries.pop_lru() {
-                            usage = usage.saturating_sub(entry.memory_usage());
-                        } else {
-                            break;
+                    let loaded = {
+                        let mut entries = cache.lock().unwrap();
+                        entries.load(cache_file.as_path());
+                        let mut usage = entries
+                            .iter()
+                            .map(|(_, entry)| entry.memory_usage())
+                            .sum::<usize>();
+                        while memory_limit > 0 && usage > memory_limit {
+                            if let Some((_, entry)) = entries.pop_lru() {
+                                usage = usage.saturating_sub(entry.memory_usage());
+                            } else {
+                                break;
+                            }
                         }
+                        memory_usage.store(usage, Ordering::Relaxed);
+                        !entries.is_empty()
+                    };
+                    // Nothing else schedules the first check: restored
+                    // entries would wait for the next upstream answer.
+                    if loaded && let Some(notify) = loaded_notify {
+                        notify.notify_after(Duration::ZERO).await;
                     }
-                    memory_usage.store(usage, Ordering::Relaxed);
                 }
                 let interval = Duration::from_secs(cache_checkpoint_time);
                 loop {
@@ -127,7 +148,7 @@ impl DnsCacheMiddleware {
         let mw = Self {
             cfg: cfg.clone(),
             cache: Arc::new(cache),
-            prefetch_notify: Arc::new(DomainPrefetchingNotify::new()),
+            prefetch_notify,
             client: dns_handle.with_new_opt(ServerOpts {
                 is_background: true,
                 ..Default::default()
@@ -164,7 +185,7 @@ impl DnsCacheMiddleware {
                 prefetch_notify.notified().await;
 
                 let now = Instant::now();
-                let most_recent;
+                let mut most_recent;
                 if now - last_check > min_interval {
                     last_check = now;
 
@@ -182,7 +203,13 @@ impl DnsCacheMiddleware {
                         expired
                     };
 
-                    prefetch_domains(&client, &cache, expired).await;
+                    // A batch can take minutes (16 a second): count the next
+                    // check from when it was found due, not from the end.
+                    let mut next_at = now + most_recent;
+                    if let Some(retry_at) = prefetch_domains(&client, &cache, expired).await {
+                        next_at = next_at.min(retry_at);
+                    }
+                    most_recent = next_at.saturating_duration_since(Instant::now());
                 } else {
                     most_recent = Duration::ZERO;
                 }
@@ -238,7 +265,13 @@ impl DnsCacheMiddleware {
                         started_from,
                     );
                 } else {
-                    cache.insert_response(lookup, Instant::now(), ttl, &server_group_name);
+                    // The client was counted when the first answer was cached.
+                    cache.insert_background_response(
+                        lookup,
+                        Instant::now(),
+                        ttl,
+                        &server_group_name,
+                    );
                 }
                 if cfg.prefetch_domain() {
                     prefetch_notify
@@ -278,7 +311,13 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for DnsCacheMiddl
                     .get(|r| r.no_serve_expired)
                     .unwrap_or_default();
 
-            let cached_res = self.cache.get(query, Instant::now());
+            // Only an answer this lookup can use counts as a client hit.
+            let cached_res = self.cache.get_usable(
+                query,
+                Instant::now(),
+                Some(ctx.server_group_name()),
+                ctx.cfg().serve_expired() && !no_serve_expired,
+            );
 
             match cached_res {
                 // check if it's the same nameserver group.
@@ -373,11 +412,12 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for DnsCacheMiddl
                     // entries too.
                     let ttl = ctx.rr_ttl_limits().apply(ttl);
                     if ttl > 0 && !ctx.no_cache {
-                        self.cache.insert_response(
+                        self.cache.insert_response_from(
                             lookup.clone(),
                             Instant::now(),
                             ttl,
                             ctx.server_group_name(),
+                            !ctx.server_opts.is_background,
                         );
                         // With prefer-ip, a cached negative first answer does
                         // not cancel the selection: a slower upstream may
@@ -409,11 +449,14 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for DnsCacheMiddl
                     // SmartDNS does; replies get the same limits.
                     let ttl = lookup.min_ttl().map(|ttl| ctx.rr_ttl_limits().apply(ttl));
 
-                    self.cache.insert_response(
+                    // A background refresh (prefetch, serve-expired) is not
+                    // a client's use: it must not keep an idle entry alive.
+                    self.cache.insert_response_from(
                         lookup.clone(),
                         Instant::now(),
                         ttl.unwrap_or(0),
                         server_group_name,
+                        !ctx.server_opts.is_background,
                     );
 
                     // The client got the first upstream answer without probing.
@@ -473,12 +516,15 @@ fn negative_response_ttl(response: &DnsResponse) -> Option<u32> {
 // or fill the router's connection tracking table by cycling UDP source ports.
 const MAX_PREFETCH_CONCURRENCY: usize = 16;
 
+/// Returns the earliest retry of a prefetch that failed.
 async fn prefetch_domains(
     client: &DnsHandle,
     cache: &DnsCache,
     domains: Vec<(Query, Option<String>)>,
-) {
+) -> Option<Instant> {
     use futures_util::{StreamExt, stream};
+
+    let earliest_retry = Mutex::new(None::<Instant>);
 
     let mut batches = stream::iter(domains).chunks(MAX_PREFETCH_CONCURRENCY);
     let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -488,16 +534,24 @@ async fn prefetch_domains(
         interval.tick().await;
         stream::iter(batch)
             .for_each_concurrent(MAX_PREFETCH_CONCURRENCY, |(query, group)| {
+                // The entry's upstream group, as C SmartDNS's dns_group_name:
+                // not a rule group, whose rules the client's lookup may not
+                // have had. Without it a `bind -group` with no domain rule
+                // would refresh from the default group.
                 let opts = ServerOpts {
                     is_background: true,
-                    rule_group: group,
+                    group,
                     ..Default::default()
                 };
                 let client = client.with_new_opt(opts);
+                let earliest_retry = &earliest_retry;
                 async move {
                     let now = Instant::now();
                     client.send(query.clone()).await;
-                    cache.finish_prefetch(&query, Instant::now());
+                    if let Some(retry_at) = cache.finish_prefetch(&query, Instant::now()) {
+                        let mut earliest = earliest_retry.lock().unwrap();
+                        *earliest = Some(earliest.map_or(retry_at, |at| at.min(retry_at)));
+                    }
                     debug!(
                         "Prefetch domain {} {}, elapsed {:?}",
                         query.name(),
@@ -508,6 +562,7 @@ async fn prefetch_domains(
             })
             .await;
     }
+    earliest_retry.into_inner().unwrap()
 }
 
 struct DomainPrefetchingNotify {
@@ -557,6 +612,20 @@ impl Deref for DomainPrefetchingNotify {
     }
 }
 
+/// How long an expired entry no client uses is still prefetched when
+/// serve-expired-ttl is unset: C SmartDNS's default with prefetch on.
+const DEFAULT_PREFETCH_IDLE_LIFETIME: u64 = 7 * 24 * 3600;
+/// serve-expired-ttl 0: C SmartDNS reads it as a year.
+const UNLIMITED_PREFETCH_IDLE_LIFETIME: u64 = 365 * 24 * 3600;
+
+/// Prefetch credit of an entry without serve-expired, as C SmartDNS's hitnum:
+/// a new entry may be prefetched until its credit runs out, each prefetch
+/// spends one, and each client hit adds a step that grows with use.
+const PREFETCH_CREDIT_INITIAL: u32 = 3;
+const PREFETCH_CREDIT_MAX: u32 = 6000;
+const PREFETCH_CREDIT_STEP_MIN: u32 = 3;
+const PREFETCH_CREDIT_STEP_MAX: u32 = 6;
+
 /// Maximum TTL as defined in https://tools.ietf.org/html/rfc2181, 2147483647
 /// Setting this to a value of 1 day, in seconds
 const MAX_TTL: u32 = 86400_u32;
@@ -570,9 +639,30 @@ pub struct DnsCache {
     memory_limit: usize,
     memory_usage: Arc<AtomicUsize>,
     prefetch_time: u64,
+    /// With serve-expired: how long after its last client use an expired
+    /// entry is still prefetched; past it the entry is dropped instead.
+    /// `None` keeps every entry (tests).
+    idle_lifetime: Option<Duration>,
+    /// With serve-expired: each entry's prefetch waits an extra share of
+    /// this, fixed per name (across restarts too), so a batch refreshed
+    /// together does not stay a batch. Zero in tests.
+    prefetch_spread: Duration,
 }
 
 impl DnsCache {
+    fn prefetch_spread_of(&self, query: &Query) -> Duration {
+        use std::hash::{Hash, Hasher};
+        let spread = self.prefetch_spread.as_secs();
+        if !self.serve_expired || spread == 0 {
+            return Duration::ZERO;
+        }
+        // A fixed hasher, not a per-process seed: a restart (and the
+        // persisted cache) must not draw new shares and bunch entries again.
+        let mut hasher = std::hash::DefaultHasher::new();
+        query.hash(&mut hasher);
+        Duration::from_secs(hasher.finish() % spread)
+    }
+
     pub fn memory_bytes(&self) -> usize {
         self.memory_usage.load(Ordering::Relaxed)
     }
@@ -622,6 +712,8 @@ impl DnsCache {
             memory_limit: 0,
             memory_usage: Arc::new(AtomicUsize::new(0)),
             prefetch_time: 0,
+            idle_lifetime: None,
+            prefetch_spread: Duration::ZERO,
         }
     }
 
@@ -667,7 +759,31 @@ impl DnsCache {
         ttl: u32,
         name_server_group: &str,
     ) {
-        self.insert_response_when(response, now, ttl, name_server_group, None);
+        self.insert_response_from(response, now, ttl, name_server_group, true);
+    }
+
+    /// Inserts an answer no client asked for just now (a prefetch, a
+    /// serve-expired refresh, a deferred speed check): the entry keeps the
+    /// hits and the last use of the one it replaces.
+    fn insert_background_response(
+        &self,
+        response: DnsResponse,
+        now: Instant,
+        ttl: u32,
+        name_server_group: &str,
+    ) {
+        self.insert_response_from(response, now, ttl, name_server_group, false);
+    }
+
+    fn insert_response_from(
+        &self,
+        response: DnsResponse,
+        now: Instant,
+        ttl: u32,
+        name_server_group: &str,
+        by_client: bool,
+    ) {
+        self.insert_response_when(response, now, ttl, name_server_group, None, by_client);
     }
 
     /// Inserts only if the entry for the query is still the one
@@ -680,7 +796,14 @@ impl DnsCache {
         name_server_group: &str,
         started_from: Instant,
     ) -> bool {
-        self.insert_response_when(response, now, ttl, name_server_group, Some(started_from))
+        self.insert_response_when(
+            response,
+            now,
+            ttl,
+            name_server_group,
+            Some(started_from),
+            false,
+        )
     }
 
     fn insert_response_when(
@@ -690,6 +813,7 @@ impl DnsCache {
         ttl: u32,
         name_server_group: &str,
         only_replacing: Option<Instant>,
+        by_client: bool,
     ) -> bool {
         // A client that asks again over TCP must not get the same part of the
         // answer from the cache.
@@ -716,16 +840,50 @@ impl DnsCache {
                 return false;
             }
             let mut usage = self.memory_usage.load(Ordering::Relaxed);
-            if let Some(previous) = cache.get_mut(&query) {
+            // Only a client's lookup makes an entry recently used.
+            let previous = if by_client {
+                cache.get_mut(&query)
+            } else {
+                cache.peek_mut(&query)
+            };
+            if let Some(previous) = previous {
                 usage = usage.saturating_sub(previous.memory_usage());
-                let hits = previous.stats.hits;
+                let mut stats = previous.stats.clone();
+                let credit = previous.prefetch_credit;
                 *previous = entry;
-                previous.stats.hits = hits + 1;
+                stats.inserted_at = previous.stats.inserted_at;
+                previous.stats = stats;
+                previous.prefetch_credit = credit;
+                if by_client {
+                    previous.stats.hit();
+                    previous.prefetch_credit.hit();
+                }
                 usage += previous.memory_usage();
             } else {
+                // A new entry no client asked for must not evict one a
+                // client did: with the cache full, it is not kept.
+                if !by_client
+                    && (cache.len() >= cache.cap().get()
+                        || (self.memory_limit > 0
+                            && usage + entry.memory_usage() > self.memory_limit))
+                {
+                    return false;
+                }
+                let mut entry = entry;
+                if !by_client {
+                    // A refresh whose entry was evicted while it ran, or a
+                    // lookup of the other family for dual-stack selection:
+                    // no client has used it, so it is evicted first and,
+                    // unless one does, neither kept nor prefetched.
+                    entry.stats.last_access = std::time::UNIX_EPOCH;
+                    entry.prefetch_credit = PrefetchCredit::spent();
+                }
                 usage += entry.memory_usage();
-                if let Some((_, evicted)) = cache.push(query, entry) {
+                if let Some((_, evicted)) = cache.push(query.clone(), entry) {
                     usage = usage.saturating_sub(evicted.memory_usage());
+                }
+                if !by_client {
+                    cache.demote(&query);
                 }
             }
             while self.memory_limit > 0 && usage > self.memory_limit {
@@ -742,9 +900,23 @@ impl DnsCache {
 
     /// Based on the query, see if there are any records available
     fn get(&self, query: &Query, now: Instant) -> Option<(DnsResponse, CacheStatus)> {
+        self.get_usable(query, now, None, true)
+    }
+
+    /// As `get`, for an answer of `group` (any when `None`), and an expired
+    /// one only with `allow_expired`. Any other is not returned, so the
+    /// lookup that goes upstream instead does not count as a hit.
+    fn get_usable(
+        &self,
+        query: &Query,
+        now: Instant,
+        group: Option<&str>,
+        allow_expired: bool,
+    ) -> Option<(DnsResponse, CacheStatus)> {
         let mut cache = self.cache.lock().unwrap();
 
-        let value = cache.get_mut(query)?;
+        // Look before promoting: an answer not returned is not a use.
+        let value = cache.peek(query)?;
         if !value.is_current(now)
             && (negative_response_ttl(&value.data).is_some()
                 || !self.serve_expired
@@ -757,8 +929,15 @@ impl DnsCache {
                 .fetch_sub(removed.memory_usage(), Ordering::Relaxed);
             return None;
         }
+        if group.is_some_and(|group| value.data.name_server_group() != Some(group))
+            || (!allow_expired && !value.is_current(now))
+        {
+            return None;
+        }
+        let value = cache.get_mut(query)?;
 
         value.stats.hit();
+        value.prefetch_credit.hit();
         let (ttl, status) = if value.is_current(now) {
             (value.ttl(now).as_secs() as u32, CacheStatus::Valid)
         } else {
@@ -827,7 +1006,9 @@ impl DnsCache {
         Some((res, status))
     }
 
-    fn finish_prefetch(&self, query: &Query, now: Instant) {
+    /// Returns when a failed prefetch is due again, so the scheduler wakes
+    /// for it.
+    fn finish_prefetch(&self, query: &Query, now: Instant) -> Option<Instant> {
         let mut cache = self.cache.lock().unwrap();
         if let Some(entry) = cache.peek_mut(query)
             && entry.is_in_prefetching
@@ -835,8 +1016,16 @@ impl DnsCache {
             // Successful insertion already resets the flag. Failed refreshes
             // must become eligible again without continuously retrying.
             entry.is_in_prefetching = false;
-            entry.retry_prefetch_at = Some(now + Duration::from_secs(self.prefetch_time.max(1)));
+            if !self.serve_expired && !entry.prefetch_credit.allows_prefetch() {
+                // That was its last prefetch: no retry, it goes once expired.
+                entry.retry_prefetch_at = None;
+                return Some(entry.valid_until.max(now));
+            }
+            let retry_at = now + Duration::from_secs(self.prefetch_time.max(1));
+            entry.retry_prefetch_at = Some(retry_at);
+            return Some(retry_at);
         }
+        None
     }
 
     /// Marks an entry as being refreshed. Returns false when the entry is
@@ -915,16 +1104,14 @@ impl DnsCache {
 
         if !cache.is_empty() {
             let mut expired = vec![];
+            let mut idle = vec![];
             let delay = if self.serve_expired {
-                self.prefetch_time
+                Duration::from_secs(self.prefetch_time)
             } else {
-                0
+                Duration::ZERO
             };
-            let check_time = if delay > 0 {
-                now.checked_sub(Duration::from_secs(delay)).unwrap_or(now)
-            } else {
-                now
-            } + Duration::from_secs(seconds_ahead.unwrap_or(5)); // 5 seconds ahead
+            let check_time = now + Duration::from_secs(seconds_ahead.unwrap_or(5)); // 5 seconds ahead
+            let wall_now = std::time::SystemTime::now();
 
             for (query, entry) in cache.iter_mut() {
                 if negative_response_ttl(&entry.data).is_some() {
@@ -944,9 +1131,40 @@ impl DnsCache {
                     continue;
                 }
 
-                if entry.is_current(check_time) {
-                    most_recent = most_recent.min(entry.ttl(check_time));
+                // Entries refreshed in one batch would come due together
+                // again, every time: each waits its own share of the spread.
+                let due = entry.valid_until + delay + self.prefetch_spread_of(query);
+                if check_time <= due {
+                    most_recent = most_recent.min(due - check_time);
                     continue;
+                }
+
+                // A prefetch is no client's use. Without one for long, the
+                // entry goes instead of being refreshed forever (after C
+                // SmartDNS: serve-expired-ttl, and hitnum without
+                // serve-expired).
+                let keep = if self.serve_expired {
+                    self.idle_lifetime.is_none_or(|lifetime| {
+                        wall_now
+                            .duration_since(entry.stats.last_access)
+                            .unwrap_or_default()
+                            < lifetime
+                    })
+                } else {
+                    entry.prefetch_credit.allows_prefetch()
+                };
+                if !keep {
+                    // A prefetch starts a little early; dropping waits for
+                    // the entry to expire, so it still answers until then.
+                    if entry.is_current(now) {
+                        most_recent = most_recent.min(entry.ttl(now));
+                    } else {
+                        idle.push(query.to_owned());
+                    }
+                    continue;
+                }
+                if !self.serve_expired {
+                    entry.prefetch_credit.spend();
                 }
 
                 entry.is_in_prefetching = true;
@@ -956,6 +1174,12 @@ impl DnsCache {
                     entry.stats.hits,
                     entry.data.name_server_group().map(String::from),
                 ));
+            }
+            for query in idle {
+                if let Some(removed) = cache.pop(&query) {
+                    self.memory_usage
+                        .fetch_sub(removed.memory_usage(), Ordering::Relaxed);
+                }
             }
             drop(cache);
 
@@ -1007,8 +1231,51 @@ struct DnsCacheEntry {
     is_expired_refreshing: bool,
     retry_prefetch_at: Option<Instant>,
     stats: DnsCacheStats,
+    prefetch_credit: PrefetchCredit,
     reply_ttl: Option<u32>,
     ttl_reply: Option<Box<TtlReply>>,
+}
+
+/// See `PREFETCH_CREDIT_INITIAL`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrefetchCredit {
+    credit: u32,
+    step: u32,
+}
+
+impl Default for PrefetchCredit {
+    fn default() -> Self {
+        Self {
+            credit: PREFETCH_CREDIT_INITIAL,
+            step: PREFETCH_CREDIT_STEP_MIN,
+        }
+    }
+}
+
+impl PrefetchCredit {
+    fn hit(&mut self) {
+        self.credit = (self.credit + self.step).min(PREFETCH_CREDIT_MAX);
+        self.step = (self.step + 1).min(PREFETCH_CREDIT_STEP_MAX);
+    }
+
+    /// No prefetch left: the entry goes when it expires.
+    fn spent() -> Self {
+        Self {
+            credit: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Whether a prefetch may spend a credit and leave one: C SmartDNS drops
+    /// the entry when the decrement reaches zero.
+    fn allows_prefetch(&self) -> bool {
+        self.credit > 1
+    }
+
+    fn spend(&mut self) {
+        self.credit = self.credit.saturating_sub(1);
+        self.step = self.step.saturating_sub(1).max(PREFETCH_CREDIT_STEP_MIN);
+    }
 }
 
 #[derive(Clone)]
@@ -1053,6 +1320,7 @@ impl DnsCacheEntry {
             is_expired_refreshing: false,
             retry_prefetch_at: None,
             stats: DnsCacheStats::new(),
+            prefetch_credit: PrefetchCredit::default(),
             reply_ttl: None,
             ttl_reply: None,
         }
@@ -1144,6 +1412,21 @@ impl BinEncodable for DnsCacheEntry {
         };
         encoder.emit_u8(kind)?;
         encoder.emit_u32(micros)?;
+        // last client use, so a restart does not make idle entries look used
+        encoder.emit_u8(7)?;
+        let last_access = self
+            .stats
+            .last_access
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        encoder.emit_u32((last_access >> 32) as u32)?;
+        encoder.emit_u32(last_access as u32)?;
+        // prefetch credit (without serve-expired), so a restart does not
+        // grant an unused entry new prefetches
+        encoder.emit_u8(8)?;
+        encoder.emit_u32(self.prefetch_credit.credit)?;
+        encoder.emit_u8(self.prefetch_credit.step as u8)?;
         encoder.emit_u8(4)?;
         encoder.emit_u32(self.stats.hits as u32)?;
         Ok(())
@@ -1208,6 +1491,25 @@ impl<'r> BinDecodable<'r> for DnsCacheEntry {
             };
             field = decoder.read_u8()?.unverified();
         }
+        let mut last_access = None;
+        if field == 7 {
+            let secs = ((decoder.read_u32()?.unverified() as u64) << 32)
+                | decoder.read_u32()?.unverified() as u64;
+            // A clock that went back leaves the entry as used now.
+            last_access = Some(
+                (std::time::UNIX_EPOCH + Duration::from_secs(secs))
+                    .min(std::time::SystemTime::now()),
+            );
+            field = decoder.read_u8()?.unverified();
+        }
+        let mut prefetch_credit = None;
+        if field == 8 {
+            let credit = decoder.read_u32()?.unverified().min(PREFETCH_CREDIT_MAX);
+            let step = (decoder.read_u8()?.unverified() as u32)
+                .clamp(PREFETCH_CREDIT_STEP_MIN, PREFETCH_CREDIT_STEP_MAX);
+            prefetch_credit = Some(PrefetchCredit { credit, step });
+            field = decoder.read_u8()?.unverified();
+        }
         if field != 4 {
             return Err(DecodeError::InsufficientBytes.into());
         }
@@ -1221,6 +1523,12 @@ impl<'r> BinDecodable<'r> for DnsCacheEntry {
         }
         let mut entry = DnsCacheEntry::new(res, valid_until);
         entry.stats.hits = hits as usize;
+        if let Some(last_access) = last_access {
+            entry.stats.last_access = last_access;
+        }
+        if let Some(prefetch_credit) = prefetch_credit {
+            entry.prefetch_credit = prefetch_credit;
+        }
 
         Ok(entry)
     }
@@ -1299,7 +1607,8 @@ impl PersistCache for LruCache<Query, DnsCacheEntry> {
             Ok(entries) => {
                 let count = entries.len();
                 let cache = self;
-                for entry in entries {
+                // Saved most recently used first: put the least recent first.
+                for entry in entries.into_iter().rev() {
                     let query = entry.data.query().clone();
                     cache.put(query, entry);
                 }
@@ -2189,7 +2498,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(request.1.is_background);
-            assert_eq!(request.1.rule_group.as_deref(), Some("prefetch-group"));
+            assert_eq!(request.1.group.as_deref(), Some("prefetch-group"));
+            assert_eq!(request.1.rule_group, None);
             pending.push(request);
         }
         tokio::task::yield_now().await;
@@ -2566,6 +2876,425 @@ mod tests {
         assert!(!cache.begin_refresh(&query));
         cache.end_refresh(&query);
         assert!(cache.begin_refresh(&query));
+    }
+
+    fn a_response(name: &str, ttl: u32) -> (Query, DnsResponse) {
+        let query = Query::query(name.parse().unwrap(), RecordType::A);
+        let record = Record::from_rdata(
+            query.name().clone(),
+            ttl,
+            RData::A("192.0.2.1".parse().unwrap()),
+        );
+        let response = DnsResponse::new_with_max_ttl(query.clone(), [record]);
+        (query, response)
+    }
+
+    fn set_last_access(cache: &DnsCache, query: &Query, at: std::time::SystemTime) {
+        cache
+            .cache
+            .lock()
+            .unwrap()
+            .peek_mut(query)
+            .unwrap()
+            .stats
+            .last_access = at;
+    }
+
+    fn last_access(cache: &DnsCache, query: &Query) -> (usize, std::time::SystemTime) {
+        let cache = cache.cache.lock().unwrap();
+        let stats = &cache.peek(query).unwrap().stats;
+        (stats.hits, stats.last_access)
+    }
+
+    #[test]
+    fn test_background_refresh_is_not_a_client_use() {
+        let cache = DnsCache::new(10, true, 0, 5);
+        let (query, response) = a_response("idle.example.", 30);
+        let now = Instant::now();
+        cache.insert_response(response.clone(), now, 30, "default");
+        let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        set_last_access(&cache, &query, long_ago);
+
+        cache.insert_background_response(response.clone(), now, 30, "default");
+        assert_eq!(last_access(&cache, &query), (0, long_ago));
+        assert!(cache.insert_response_if_current(
+            response.clone(),
+            now,
+            30,
+            "default",
+            now + Duration::from_secs(30),
+        ));
+        assert_eq!(last_access(&cache, &query), (0, long_ago));
+
+        cache.insert_response(response, now, 30, "default");
+        let (hits, used) = last_access(&cache, &query);
+        assert_eq!(hits, 1);
+        assert!(used > long_ago);
+    }
+
+    #[test]
+    fn test_idle_expired_entry_is_dropped_instead_of_prefetched() {
+        let mut cache = DnsCache::new(10, true, 0, 5);
+        cache.prefetch_time = 30;
+        cache.idle_lifetime = Some(Duration::from_secs(3600));
+        let (used, used_response) = a_response("used.example.", 10);
+        let (idle, idle_response) = a_response("idle.example.", 10);
+        let now = Instant::now();
+        cache.insert_response(used_response, now, 10, "default");
+        cache.insert_response(idle_response, now, 10, "default");
+        set_last_access(
+            &cache,
+            &idle,
+            std::time::SystemTime::now() - Duration::from_secs(7200),
+        );
+        let usage = cache.memory_bytes();
+
+        let (expired, _) = cache.get_expired(now + Duration::from_secs(41), Some(0));
+        assert_eq!(expired, vec![(used.clone(), Some("default".into()))]);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.cache.lock().unwrap().peek(&idle).is_none());
+        assert!(cache.memory_bytes() < usage);
+    }
+
+    #[test]
+    fn test_unset_or_zero_serve_expired_ttl_gives_c_idle_lifetimes() {
+        let build = |directives: &[&str]| {
+            let cfg = directives
+                .iter()
+                .fold(RuntimeConfig::builder(), |builder, directive| {
+                    builder.with(directive)
+                })
+                .with("cache-persist no")
+                .build()
+                .unwrap();
+            let (_, handle) = DnsHandle::mock();
+            DnsCacheMiddleware::new(&Arc::new(cfg), handle)
+                .cache()
+                .idle_lifetime
+        };
+        assert_eq!(
+            build(&["serve-expired yes"]),
+            Some(Duration::from_secs(7 * 24 * 3600))
+        );
+        assert_eq!(
+            build(&["serve-expired yes", "serve-expired-ttl 0"]),
+            Some(Duration::from_secs(365 * 24 * 3600))
+        );
+        assert_eq!(
+            build(&["serve-expired yes", "serve-expired-ttl 86400"]),
+            Some(Duration::from_secs(86400))
+        );
+    }
+
+    #[test]
+    fn test_prefetch_spread_staggers_a_batch() {
+        let now = Instant::now();
+        let due_at = |secs: u64| {
+            let mut cache = DnsCache::new(100, true, 0, 5);
+            cache.prefetch_time = 3600;
+            cache.prefetch_spread = Duration::from_secs(900);
+            for i in 0..60 {
+                let (_, response) = a_response(&format!("batch{i}.example."), 10);
+                cache.insert_response(response, now, 10, "default");
+            }
+            cache
+                .get_expired(now + Duration::from_secs(secs), Some(0))
+                .0
+                .len()
+        };
+        assert_eq!(due_at(10 + 3600), 0);
+        let midway = due_at(10 + 3600 + 450);
+        assert!(midway > 0 && midway < 60, "{midway} of 60 due midway");
+        assert_eq!(due_at(10 + 3600 + 900), 60);
+    }
+
+    #[test]
+    fn test_prefetch_credit_without_serve_expired() {
+        let cache = DnsCache::new(10, false, 0, 5);
+        let (query, response) = a_response("credit.example.", 10);
+        let mut now = Instant::now();
+        cache.insert_response(response.clone(), now, 10, "default");
+
+        // Two prefetches without a client hit, then the entry goes.
+        for _ in 0..2 {
+            now += Duration::from_secs(10);
+            let (expired, _) = cache.get_expired(now, Some(5));
+            assert_eq!(expired.len(), 1);
+            cache.insert_background_response(response.clone(), now, 10, "default");
+        }
+        // Out of credit: no prefetch, and dropped once expired.
+        now += Duration::from_secs(10);
+        assert!(cache.get_expired(now, Some(5)).0.is_empty());
+        assert_eq!(cache.len(), 1);
+        now += Duration::from_secs(1);
+        assert!(cache.get_expired(now, Some(5)).0.is_empty());
+        assert_eq!(cache.len(), 0);
+
+        // A client hit earns more: 3 + 3 credits, so five prefetches.
+        cache.insert_response(response.clone(), now, 10, "default");
+        assert!(cache.get(&query, now).is_some());
+        for _ in 0..5 {
+            now += Duration::from_secs(10);
+            assert_eq!(cache.get_expired(now, Some(5)).0.len(), 1);
+            cache.insert_background_response(response.clone(), now, 10, "default");
+        }
+        now += Duration::from_secs(11);
+        assert!(cache.get_expired(now, Some(5)).0.is_empty());
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn test_persist_keeps_the_last_client_use() {
+        let mut entry = create_lookup("used.example.", RData::A("192.0.2.1".parse().unwrap()), 60);
+        let used = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        entry.stats.last_access = used;
+        let mut data = vec![];
+        DnsCacheEntry::serialize_many(std::iter::once(&entry), &mut data).unwrap();
+        let restored = DnsCacheEntry::deserialize_many(&data).unwrap();
+        assert_eq!(restored[0].stats.last_access, used);
+
+        // A file from before the fields: no tags 7 (9 bytes) and 8 (6 bytes)
+        // before the hits (tag 4, 5 bytes).
+        let old = [&data[..data.len() - 20], &data[data.len() - 5..]].concat();
+        assert_eq!(old[old.len() - 5], 4);
+        let restored = DnsCacheEntry::deserialize_many(&old).unwrap();
+        assert!(restored[0].stats.last_access > used);
+    }
+
+    #[test]
+    fn test_background_writes_neither_promote_nor_revive() {
+        let cache = DnsCache::new(2, true, 0, 5);
+        let now = Instant::now();
+        let (a, a_answer) = a_response("a.example.", 30);
+        let (b, b_answer) = a_response("b.example.", 30);
+        let (c, c_answer) = a_response("c.example.", 30);
+        cache.insert_response(a_answer.clone(), now, 30, "default");
+        cache.insert_response(b_answer, now, 30, "default");
+        // A refresh of the older entry leaves it the least recently used.
+        cache.insert_background_response(a_answer.clone(), now, 30, "default");
+        cache.insert_response(c_answer, now, 30, "default");
+        let present = |q: &Query| cache.cache.lock().unwrap().peek(q).is_some();
+        assert!(!present(&a) && present(&b) && present(&c));
+
+        // A refresh whose entry was evicted meanwhile does not evict a
+        // client's entry to come back.
+        let usage = cache.memory_bytes();
+        cache.insert_background_response(a_answer.clone(), now, 30, "default");
+        assert!(!present(&a) && present(&b) && present(&c));
+        assert_eq!(cache.memory_bytes(), usage);
+
+        // With room it may stay, as no client's: evicted first, never kept.
+        let roomy = DnsCache::new(3, true, 0, 5);
+        let (_, b_answer) = a_response("b.example.", 30);
+        roomy.insert_response(b_answer, now, 30, "default");
+        roomy.insert_background_response(a_answer, now, 30, "default");
+        let entries = roomy.cache.lock().unwrap();
+        let revived = entries.peek(&a).unwrap();
+        assert_eq!(revived.stats.last_access, std::time::UNIX_EPOCH);
+        assert!(!revived.prefetch_credit.allows_prefetch());
+        assert_eq!(entries.peek_lru().unwrap().0, &a);
+    }
+
+    #[test]
+    fn test_persist_keeps_the_lru_order() {
+        let mut lru = LruCache::new(NonZeroUsize::new(10).unwrap());
+        for name in ["old.example.", "mid.example.", "new.example."] {
+            let entry = create_lookup(name, RData::A("192.0.2.1".parse().unwrap()), 60);
+            lru.put(entry.data.query().clone(), entry);
+        }
+        let path = std::env::temp_dir().join(format!(
+            "smartdns-lru-order-test-{}.cache",
+            std::process::id()
+        ));
+        lru.persist(&path);
+        let mut restored = LruCache::new(NonZeroUsize::new(10).unwrap());
+        restored.load(&path);
+        let _ = std::fs::remove_file(&path);
+        let order = |lru: &LruCache<Query, DnsCacheEntry>| {
+            lru.iter()
+                .map(|(q, _)| q.name().to_ascii())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&restored), order(&lru));
+    }
+
+    #[tokio::test]
+    async fn test_restored_cache_starts_the_prefetch_checks() {
+        let path = std::env::temp_dir().join(format!(
+            "smartdns-restore-prefetch-test-{}.cache",
+            std::process::id()
+        ));
+        let mut entry = create_lookup(
+            "restored.example.",
+            RData::A("192.0.2.1".parse().unwrap()),
+            60,
+        );
+        entry.valid_until = Instant::now() + Duration::from_secs(2);
+        let mut data = vec![];
+        DnsCacheEntry::serialize_many(std::iter::once(&entry), &mut data).unwrap();
+        std::fs::write(&path, data).unwrap();
+
+        let cfg = RuntimeConfig::builder()
+            .with("serve-expired no")
+            .with("prefetch-domain yes")
+            .with("cache-persist yes")
+            .with(&format!("cache-file {}", path.display()))
+            .build()
+            .unwrap();
+        let (mut receiver, handle) = DnsHandle::mock();
+        let _middleware = DnsCacheMiddleware::new(&Arc::new(cfg), handle);
+        // No query arrives: only the restored entry can schedule its prefetch.
+        let request = tokio::time::timeout(Duration::from_secs(8), receiver.recv())
+            .await
+            .expect("the restored entry should be prefetched")
+            .unwrap();
+        assert!(request.1.is_background);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_spent_credit_drops_the_entry_only_once_expired() {
+        let cache = DnsCache::new(10, false, 0, 5);
+        let (query, response) = a_response("early.example.", 10);
+        let now = Instant::now();
+        cache.insert_response(response, now, 10, "default");
+        cache
+            .cache
+            .lock()
+            .unwrap()
+            .peek_mut(&query)
+            .unwrap()
+            .prefetch_credit = PrefetchCredit::spent();
+
+        // Due for a prefetch 5 s ahead, but still valid: it stays.
+        let early = now + Duration::from_secs(6);
+        let (expired, most_recent) = cache.get_expired(early, Some(5));
+        assert!(expired.is_empty());
+        assert!(most_recent <= Duration::from_secs(4));
+        assert!(cache.get(&query, early).is_some());
+        cache
+            .cache
+            .lock()
+            .unwrap()
+            .peek_mut(&query)
+            .unwrap()
+            .prefetch_credit = PrefetchCredit::spent();
+
+        assert!(
+            cache
+                .get_expired(now + Duration::from_secs(11), Some(5))
+                .0
+                .is_empty()
+        );
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn test_failed_last_prefetch_does_not_keep_the_entry() {
+        let mut cache = DnsCache::new(10, false, 0, 5);
+        cache.prefetch_time = 8 * 3600;
+        let (query, response) = a_response("last.example.", 10);
+        let now = Instant::now();
+        cache.insert_response(response, now, 10, "default");
+        cache
+            .cache
+            .lock()
+            .unwrap()
+            .peek_mut(&query)
+            .unwrap()
+            .prefetch_credit = PrefetchCredit { credit: 2, step: 3 };
+        let early = now + Duration::from_secs(6);
+        assert_eq!(cache.get_expired(early, Some(5)).0.len(), 1);
+        // The prefetch fails: the wake-up is its expiry, not hours later.
+        let wake = cache.finish_prefetch(&query, early).unwrap();
+        assert_eq!(wake, now + Duration::from_secs(10));
+        assert!(
+            cache
+                .get_expired(now + Duration::from_secs(11), Some(5))
+                .0
+                .is_empty()
+        );
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn test_persist_keeps_the_prefetch_credit() {
+        let mut entry = create_lookup(
+            "credit.example.",
+            RData::A("192.0.2.1".parse().unwrap()),
+            60,
+        );
+        entry.prefetch_credit = PrefetchCredit {
+            credit: 42,
+            step: 5,
+        };
+        let mut data = vec![];
+        DnsCacheEntry::serialize_many(std::iter::once(&entry), &mut data).unwrap();
+        let restored = DnsCacheEntry::deserialize_many(&data).unwrap();
+        assert_eq!(restored[0].prefetch_credit, entry.prefetch_credit);
+    }
+
+    #[tokio::test]
+    async fn test_failed_prefetch_reports_its_retry() {
+        let mut cache = DnsCache::new(10, true, 0, 5);
+        cache.prefetch_time = 30;
+        let (query, response) = a_response("retry-wake.example.", 10);
+        let now = Instant::now();
+        cache.insert_response(response, now, 10, "default");
+        let (expired, _) = cache.get_expired(now + Duration::from_secs(41), Some(0));
+        assert_eq!(expired.len(), 1);
+
+        // No upstream answers: the prefetch fails.
+        let (receiver, client) = DnsHandle::mock();
+        drop(receiver);
+        let started = Instant::now();
+        let retry_at = prefetch_domains(&client, &cache, expired).await.unwrap();
+        assert!(retry_at >= started + Duration::from_secs(30));
+        assert!(retry_at <= Instant::now() + Duration::from_secs(30));
+        assert!(cache.cache.lock().unwrap().peek(&query).is_some());
+    }
+
+    #[test]
+    fn test_unusable_cached_answer_is_not_a_hit() {
+        let cache = DnsCache::new(10, true, 0, 5);
+        let (query, response) = a_response("group.example.", 10);
+        let now = Instant::now();
+        cache.insert_response(response, now, 10, "group-a");
+        let credit = |cache: &DnsCache| {
+            cache
+                .cache
+                .lock()
+                .unwrap()
+                .peek(&query)
+                .unwrap()
+                .prefetch_credit
+        };
+        let before = (last_access(&cache, &query).0, credit(&cache));
+
+        let (other, other_response) = a_response("other.example.", 10);
+        cache.insert_response(other_response, now, 10, "group-a");
+        assert!(
+            cache
+                .get_usable(&query, now, Some("group-b"), true)
+                .is_none()
+        );
+        // Not returned, so not promoted either.
+        assert_eq!(cache.cache.lock().unwrap().peek_lru().unwrap().0, &query);
+        assert!(cache.cache.lock().unwrap().peek(&other).is_some());
+        let expired = now + Duration::from_secs(11);
+        assert!(
+            cache
+                .get_usable(&query, expired, Some("group-a"), false)
+                .is_none()
+        );
+        assert_eq!((last_access(&cache, &query).0, credit(&cache)), before);
+
+        assert!(
+            cache
+                .get_usable(&query, expired, Some("group-a"), true)
+                .is_some()
+        );
+        assert_eq!(last_access(&cache, &query).0, before.0 + 1);
     }
 
     async fn count_background_queries(
