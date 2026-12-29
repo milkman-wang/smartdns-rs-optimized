@@ -12,10 +12,10 @@ use hickory_resolver::config::NameServerConfig;
 use smallvec::{SmallVec, smallvec, smallvec_inline};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::task::ready;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{io, net::SocketAddr, pin::Pin};
 
 use crate::libdns::{
@@ -57,7 +57,7 @@ impl Connection {
                 // A faster upstream cancels this lookup. In its own task the handshake
                 // still completes and the connection is kept; otherwise a slower upstream
                 // starts a new connection for every query and never gets one.
-                tokio::spawn(async move {
+                let lookup = async move {
                     match client.send(request.clone()).first_answer().await {
                         // The cached connection was already closed by the peer (e.g. a TCP
                         // upstream that drops idle connections). `NameServer` has marked it
@@ -70,10 +70,12 @@ impl Connection {
                         }
                         res => res,
                     }
-                })
-                .await
-                .map_err(|err| ProtoError::from(format!("upstream lookup task failed: {err}")))?
-                .map(Into::into)
+                };
+                tokio::spawn(lookup.timeout(LOOKUP_LIMIT))
+                    .await
+                    .map_err(|err| ProtoError::from(format!("upstream lookup task failed: {err}")))?
+                    .map_err(|_| ProtoError::from(ProtoErrorKind::Timeout))?
+                    .map(Into::into)
             }
         }
     }
@@ -128,7 +130,18 @@ pub struct ConnectionProvider {
     resolver: Option<Arc<BootstrapResolver>>,
     options: Arc<ResolverOpts>,
     runtime_provider: RuntimeProvider,
+    retry_after: Arc<Mutex<Option<Instant>>>,
 }
+
+/// The longest a lookup may take, connecting and one retry included. It goes on after its
+/// client has given up, and an upstream can keep a connection open without ever answering.
+const LOOKUP_LIMIT: Duration = Duration::from_secs(15);
+
+/// Connection attempts that fail sooner are simply tried again by the next lookup.
+const SLOW_FAILURE: Duration = Duration::from_millis(50);
+
+/// After a slow failure further attempts fail at once for as long as it took, at most this long.
+const MAX_COOLDOWN: Duration = Duration::from_secs(1);
 
 impl Connection {
     pub fn new(
@@ -161,6 +174,7 @@ impl Connection {
                 resolver,
                 options,
                 runtime_provider,
+                retry_after: Default::default(),
             },
         ))
     }
@@ -179,6 +193,39 @@ impl crate::libdns::resolver::name_server::ConnectionProvider for ConnectionProv
         _config: &ConnectionConfig,
         _options: &ResolverOpts,
     ) -> Result<Self::FutureConn, io::Error> {
+        // `NameServer` connects while holding a lock that every other lookup waits for, and each
+        // of them tries again when that fails. An upstream that accepts connections and then
+        // stays silent, such as a proxy whose own node is down, would let one lookup go per
+        // timeout while the rest pile up without limit. So they fail together with the attempt
+        // they waited for; one that failed quickly holds up nobody.
+        let retry_after = self.retry_after.clone();
+        if retry_after
+            .lock()
+            .unwrap()
+            .is_some_and(|time| Instant::now() < time)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the last attempt to connect to the upstream just failed",
+            ));
+        }
+        let connecting = self.connect();
+        Ok(async move {
+            let started = Instant::now();
+            let result = connecting.await;
+            let elapsed = started.elapsed();
+            if result.is_err() && elapsed >= SLOW_FAILURE {
+                let cooldown = elapsed.min(MAX_COOLDOWN);
+                *retry_after.lock().unwrap() = Some(Instant::now() + cooldown);
+            }
+            result
+        }
+        .boxed())
+    }
+}
+
+impl ConnectionProvider {
+    fn connect(&self) -> ConnectionFuture {
         let server = self.server.clone();
         let options = self.options.clone();
         let runtime_proviver = self.runtime_provider.clone();
@@ -186,7 +233,7 @@ impl crate::libdns::resolver::name_server::ConnectionProvider for ConnectionProv
         type StackVec<T> = SmallVec<[T; 2]>;
         type Stack2xVec<T> = SmallVec<[T; 4]>;
 
-        Ok(async move {
+        async move {
             let bind_addr = None;
 
             let ip_addrs: StackVec<(_, StackVec<_>)> = match (server.host(), server.proto()) {
@@ -327,7 +374,7 @@ impl crate::libdns::resolver::name_server::ConnectionProvider for ConnectionProv
 
             Ok(conn)
         }
-        .boxed())
+        .boxed()
     }
 }
 
@@ -825,4 +872,76 @@ fn next_random_udp(bind_addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
         }
     }
     std::net::UdpSocket::bind(bind_addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::libdns::proto::{
+        op::Query,
+        rr::{Name, RecordType},
+        xfer::DnsRequestOptions,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Accepts connections and never says anything.
+    async fn silent_server() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn({
+            let accepted = accepted.clone();
+            async move {
+                let mut streams = Vec::new();
+                loop {
+                    streams.push(listener.accept().await.unwrap());
+                    accepted.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        (addr, accepted, task)
+    }
+
+    async fn lookup(connection: &Connection, i: usize) -> bool {
+        let name: Name = format!("q{i}.example.").parse().unwrap();
+        connection
+            .lookup(
+                &Query::query(name, RecordType::A),
+                DnsRequestOptions::default(),
+                None,
+            )
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn lookups_waiting_for_a_stalled_connection_fail_together() {
+        let (addr, accepted, server) = silent_server().await;
+        let mut options = ResolverOpts::default();
+        options.timeout = Duration::from_millis(300);
+        let url = "tcp://192.0.2.1";
+        let proxy = Some(format!("socks5://{addr}").parse().unwrap());
+        let connection = Connection::new(
+            url.parse().unwrap(),
+            Arc::new(options),
+            None,
+            proxy,
+            None,
+            None,
+        );
+
+        let started = Instant::now();
+        let lookups = (0..50).map(|i| lookup(&connection, i));
+        let answered = futures::future::join_all(lookups).await;
+        assert!(answered.iter().all(|ok| !ok));
+        assert!(started.elapsed() < MAX_COOLDOWN, "{:?}", started.elapsed());
+        assert_eq!(accepted.load(Ordering::Relaxed), 1, "one attempt for all");
+
+        assert!(!lookup(&connection, 50).await);
+        assert_eq!(accepted.load(Ordering::Relaxed), 1, "still cooling down");
+        tokio::time::sleep(MAX_COOLDOWN).await;
+        assert!(!lookup(&connection, 51).await);
+        assert_eq!(accepted.load(Ordering::Relaxed), 2, "tried again");
+        server.abort();
+    }
 }
