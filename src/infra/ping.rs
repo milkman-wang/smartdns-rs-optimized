@@ -436,6 +436,7 @@ mod icmp {
                 .sock_type_hint(auto_sock_type::detect(ICMP::V4))
                 .build(),
         )
+        .map(with_large_buffers)
         .map_err(PingError::from)
     });
 
@@ -446,8 +447,73 @@ mod icmp {
                 .sock_type_hint(auto_sock_type::detect(ICMP::V6))
                 .build(),
         )
+        .map(with_large_buffers)
         .map_err(PingError::from)
     });
+
+    /// One socket takes the replies to every probe, and a batch of names
+    /// (a prefetch, a cold start) sends hundreds at once. With the system's
+    /// default buffer (208 KiB on OpenWrt) the replies that arrive together
+    /// overflow it; each one dropped fails its ping, and the speed check then
+    /// falls back to a TCP connection. C SmartDNS asks for 512 KiB.
+    #[cfg(target_os = "linux")]
+    const SOCKET_BUFFER: libc::c_int = 1 << 20;
+
+    #[cfg(target_os = "linux")]
+    fn with_large_buffers(client: Client) -> Client {
+        let fd = client.get_socket().get_native_sock();
+        for (option, forced) in [
+            (libc::SO_RCVBUF, libc::SO_RCVBUFFORCE),
+            (libc::SO_SNDBUF, libc::SO_SNDBUFFORCE),
+        ] {
+            // The kernel caps the plain option at net.core.[rw]mem_max; the
+            // forced one passes the cap with CAP_NET_ADMIN, which the
+            // service usually has.
+            if !set_buffer(fd, option, SOCKET_BUFFER)
+                || get_buffer(fd, option).is_some_and(|size| size < SOCKET_BUFFER)
+            {
+                set_buffer(fd, forced, SOCKET_BUFFER);
+            }
+        }
+        client
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn with_large_buffers(client: Client) -> Client {
+        client
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_buffer(fd: std::os::fd::RawFd, option: libc::c_int, size: libc::c_int) -> bool {
+        // SAFETY: `fd` is the client's open socket; the value is a c_int.
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                option,
+                &size as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            ) == 0
+        }
+    }
+
+    /// The size the kernel uses, which it reports doubled (bookkeeping).
+    #[cfg(target_os = "linux")]
+    fn get_buffer(fd: std::os::fd::RawFd, option: libc::c_int) -> Option<libc::c_int> {
+        let mut size: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: as in `set_buffer`, with room for one c_int.
+        let ok = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                option,
+                &mut size as *mut libc::c_int as *mut libc::c_void,
+                &mut len,
+            ) == 0
+        };
+        ok.then_some(size / 2)
+    }
 
     pub async fn ping(ipaddr: IpAddr, opts: PingOptions) -> Result<PingOutput, PingError> {
         let PingOptions {
